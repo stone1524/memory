@@ -4,7 +4,7 @@
 
 **人类的笔记需要散文与文件夹，但 AI 的长期记忆不需要。**
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.2.1-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_个深模块原语-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -100,16 +100,18 @@ cd memory
 cargo build --release
 ```
 
-### 2. 一键接入所有 AI 客户端（MCP + CLI 双一等公民）
+### 2. 一键接入所有 AI 客户端（智能按需分流 MCP + CLI）
 
 ```bash
-# 默认 MCP 模式（4 个深原语，延迟最低、零 Shell 引号转义坑）
-memory connect --target all
+# 自动模式（推荐）：按客户端特性与 PATH 状态自动分配最优模式
+#   Antigravity / Cursor -> hybrid（MCP 热路径 + CLI 批量/故障降级）
+#   Claude Code / Codex / ZCode -> cli（0 MCP Schema Token，自动清旧 MCP 并写原生 SKILL/AGENTS）
+#   Windsurf / 未入 PATH -> mcp
+memory connect --target all --mode auto
 
-# 零 Schema 占用 CLI 模式（0 MCP Schema Token！自动清理旧 MCP 条目并写入各端原生 SKILL/AGENTS/rules）
+# 或显式指定统一模式（`mcp` | `cli` | `hybrid`）
+memory connect --target all --mode mcp
 memory connect --target all --mode cli
-
-# 混合模式（日常走 MCP 热路径，批量/管道/运维走 CLI）
 memory connect --target antigravity --target zcode --target codex --target claude --target cursor --mode hybrid
 ```
 

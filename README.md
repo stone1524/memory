@@ -4,7 +4,7 @@
 
 **Human notes are written in prose and folders. AI memory shouldn't be.**
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.2.1-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_Deep_Primitives-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -100,16 +100,18 @@ cd memory
 cargo build --release
 ```
 
-### 2. Connect All Your AI Clients in 1 Command (MCP + CLI First-Class)
+### 2. Connect All Your AI Clients in 1 Command (Auto-Routing MCP + CLI)
 
 ```bash
-# Default MCP mode (4 deep primitives, lowest latency, zero shell-escaping issues)
-memory connect --target all
+# Auto mode (Recommended): picks the optimal mode per client based on capabilities & PATH
+#   Antigravity / Cursor -> hybrid (MCP hot path + CLI batch/fallback)
+#   Claude Code / Codex / ZCode -> cli (0 MCP schema tokens, native SKILL/AGENTS)
+#   Windsurf / non-PATH -> mcp
+memory connect --target all --mode auto
 
-# Zero-schema CLI mode (0 MCP schema tokens! Auto-cleans stale MCP entries & installs native SKILL/AGENTS/rules)
+# Or force a single explicit mode (`mcp` | `cli` | `hybrid`)
+memory connect --target all --mode mcp
 memory connect --target all --mode cli
-
-# Hybrid mode (MCP for hot path + CLI for piped/batch ops)
 memory connect --target claude --target cursor --target codex --target antigravity --target zcode --mode hybrid
 ```
 

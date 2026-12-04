@@ -81,8 +81,8 @@ try {
     Write-Host "[memory] Installed $VerOut -> $TargetBin" -ForegroundColor Green
     Write-Host ""
     Write-Host "Next steps:" -ForegroundColor Yellow
-    Write-Host "  memory connect --target all              # MCP mode (default, 4 deep primitives)"
-    Write-Host "  memory connect --target all --mode cli   # Zero-schema CLI mode (0 MCP schema tokens)"
+    Write-Host "  memory connect --target all --mode auto  # Auto-pick optimal mode per client (hybrid/cli/mcp)"
+    Write-Host "  memory connect --target all --mode cli   # Force zero-schema CLI mode everywhere"
     Write-Host "  memory doctor                            # Verify daemon, vectors & audit chain"
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir

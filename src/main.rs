@@ -13,7 +13,9 @@ use memory::ipc::{
     DEFAULT_IDLE_SLEEP_SECS, IpcRequest, normalize_data_dir_key, run_daemon, send_or_spawn,
     spawn_daemon_detached, try_drain, try_ping, try_reload,
 };
-use memory::northbound::connector::{ConnectMode, connect_clients_with_mode, load_connect_state};
+use memory::northbound::connector::{
+    ConnectMode, connect_clients_with_mode, is_binary_in_path, load_connect_state,
+};
 use memory::northbound::mcp::run_mcp_stdio;
 use memory::search::build_embedder;
 use memory::southbound::{LlmConfig, run_distill_batch};
@@ -243,11 +245,11 @@ enum Commands {
     /// One-command diagnostics: binary, PATH, IPC/HTTP daemon, vector coverage, audit chain, clients
     Doctor,
 
-    /// Register memory across AI clients (`--mode mcp|cli|hybrid`)
+    /// Register memory across AI clients (`--mode auto|mcp|cli|hybrid`)
     Connect {
         #[arg(long, default_value = "all")]
         target: Vec<String>,
-        /// Integration mode: `mcp` (default), `cli` (0 MCP schema tokens), or `hybrid`
+        /// Integration mode: `auto` (per-client optimal), `mcp` (default), `cli` (0 MCP schema tokens), or `hybrid`
         #[arg(long, default_value = "mcp")]
         mode: String,
         #[arg(long, default_value_t = false)]
@@ -947,7 +949,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
         }
         Commands::Doctor => {
             let exe = std::env::current_exe().ok();
-            let in_path = check_binary_in_path();
+            let in_path = is_binary_in_path();
             let ipc_ping = try_ping(&data_dir).await.ok();
             let status_data = ipc_call(
                 &ctx,
@@ -1023,7 +1025,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             )?;
             let out: Vec<Value> = res
                 .into_iter()
-                .map(|r| json!({"target": r.target, "path": r.path, "status": r.status, "mode": parsed_mode.as_str()}))
+                .map(|r| json!({"target": r.target, "path": r.path, "status": r.status, "mode": r.mode}))
                 .collect();
             let val = Value::Array(out);
             print_output(
@@ -1095,18 +1097,6 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn check_binary_in_path() -> bool {
-    let bin_name = if cfg!(windows) {
-        "memory.exe"
-    } else {
-        "memory"
-    };
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
 }
 
 async fn check_http_health(port: u16) -> bool {

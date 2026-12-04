@@ -88,6 +88,6 @@ esac
 
 echo ""
 echo "Next steps:"
-echo "  memory connect --target all              # MCP mode (default, 4 deep primitives)"
-echo "  memory connect --target all --mode cli   # Zero-schema CLI mode (0 MCP schema tokens)"
+echo "  memory connect --target all --mode auto  # Auto-pick optimal mode per client (hybrid/cli/mcp)"
+echo "  memory connect --target all --mode cli   # Force zero-schema CLI mode everywhere"
 echo "  memory doctor                            # Verify daemon, vectors & audit chain"

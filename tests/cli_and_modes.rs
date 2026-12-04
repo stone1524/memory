@@ -126,7 +126,43 @@ fn normalize_data_dir_key_consistency_and_connect_state() {
         ConnectMode::from_str("hybrid").unwrap(),
         ConnectMode::Hybrid
     );
+    assert_eq!(ConnectMode::from_str("auto").unwrap(), ConnectMode::Auto);
     assert!(ConnectMode::from_str("invalid").is_err());
+
+    // Auto mode resolution: PATH present vs PATH absent
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("antigravity", true),
+        ConnectMode::Hybrid
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("cursor", true),
+        ConnectMode::Hybrid
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("claude", true),
+        ConnectMode::Cli
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("codex", true),
+        ConnectMode::Cli
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("zcode", true),
+        ConnectMode::Cli
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("windsurf", true),
+        ConnectMode::Mcp
+    );
+    // When binary is NOT in PATH, Auto safely defaults to MCP to prevent "command not found"
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("claude", false),
+        ConnectMode::Mcp
+    );
+    assert_eq!(
+        ConnectMode::Auto.resolve_for_target("antigravity", false),
+        ConnectMode::Mcp
+    );
 
     let mut state = ConnectState {
         default_mode: ConnectMode::Cli,
