@@ -30,6 +30,7 @@ struct HttpState {
     engine: Arc<Mutex<MemoryEngine>>,
     last_active: Arc<AtomicI64>,
     token: String,
+    port: u16,
 }
 
 pub fn load_or_create_http_token(data_dir: &Path) -> Result<String> {
@@ -64,6 +65,7 @@ pub async fn serve_http(
         engine,
         last_active,
         token,
+        port,
     };
 
     let app = Router::new()
@@ -119,7 +121,7 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "name": "memory", "version": VERSION, "build_id": BUILD_ID }))
 }
 
-async fn openapi_spec() -> Json<Value> {
+async fn openapi_spec(State(state): State<HttpState>) -> Json<Value> {
     Json(json!({
         "openapi": "3.1.0",
         "info": {
@@ -127,7 +129,7 @@ async fn openapi_spec() -> Json<Value> {
             "version": VERSION,
             "description": "Zero-prose Rust memory kernel exposing 4 compact primitives (boot, recall, commit, ops) plus MCP Streamable HTTP at /mcp."
         },
-        "servers": [{ "url": "http://127.0.0.1:47321" }],
+        "servers": [{ "url": format!("http://127.0.0.1:{}", state.port) }],
         "components": {
             "securitySchemes": {
                 "bearerAuth": { "type": "http", "scheme": "bearer" }

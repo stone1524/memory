@@ -43,9 +43,42 @@ pub struct IpcResponse {
     pub error: Option<serde_json::Value>,
 }
 
+/// Canonicalize & normalize a data directory path so equivalent spellings
+/// (`E:\AI-Memory\data`, `e:\ai-memory\data\`, `E:/AI-Memory/data`) always hash to
+/// the exact same IPC endpoint and never spawn split-brain daemons.
+pub fn normalize_data_dir_key(data_dir: &Path) -> String {
+    let resolved = if data_dir.exists() {
+        std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    } else if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(data_dir)
+    } else {
+        data_dir.to_path_buf()
+    };
+
+    let mut s = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        #[cfg(windows)]
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 /// Deterministic per-data-dir local IPC endpoint name (Windows Named Pipe / Unix Socket).
 pub fn ipc_name_for(data_dir: &Path) -> Result<Name<'static>> {
-    let key = &sha256_hex(data_dir.to_string_lossy().as_bytes())[..12];
+    let norm = normalize_data_dir_key(data_dir);
+    let key = &sha256_hex(norm.as_bytes())[..12];
     #[cfg(windows)]
     {
         let pipe_name = format!("stone1524-memory-{key}");
@@ -63,10 +96,15 @@ pub fn ipc_name_for(data_dir: &Path) -> Result<Name<'static>> {
 }
 
 #[cfg(not(windows))]
+fn socket_file_path(data_dir: &Path) -> PathBuf {
+    let norm = normalize_data_dir_key(data_dir);
+    let key = &sha256_hex(norm.as_bytes())[..12];
+    data_dir.join(format!("memory-{key}.sock"))
+}
+
+#[cfg(not(windows))]
 fn cleanup_stale_socket(data_dir: &Path) {
-    let key = &sha256_hex(data_dir.to_string_lossy().as_bytes())[..12];
-    let sock_path = data_dir.join(format!("memory-{key}.sock"));
-    let _ = std::fs::remove_file(sock_path);
+    let _ = std::fs::remove_file(socket_file_path(data_dir));
 }
 
 #[cfg(windows)]
@@ -104,7 +142,13 @@ pub fn dispatch_in_process(
             let resp = engine.ops(req, agent)?;
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
-        "__ping" => Ok(serde_json::json!({ "pong": true, "build_id": BUILD_ID })),
+        "__ping" => Ok(serde_json::json!({
+            "pong": true,
+            "build_id": BUILD_ID,
+            "version": crate::core::VERSION,
+            "pid": std::process::id()
+        })),
+        "__reload" => engine.reload_from_disk(),
         _ => Err(MemoryError::InvalidArgs(format!(
             "unknown method: {method}"
         ))),
@@ -175,39 +219,247 @@ async fn try_send_once(data_dir: &Path, req: &IpcRequest) -> Result<IpcResponse>
     serde_json::from_str(&resp_line).map_err(|e| MemoryError::Internal(e.to_string()))
 }
 
-fn spawn_daemon_detached(
+/// Probe whether a warm daemon is currently running for `data_dir` without spawning one.
+pub async fn try_ping(data_dir: &Path) -> Result<IpcResponse> {
+    let req = IpcRequest {
+        build_id: BUILD_ID.to_string(),
+        agent: "cli".to_string(),
+        method: "__ping".to_string(),
+        params: serde_json::json!({}),
+    };
+    try_send_once(data_dir, &req).await
+}
+
+/// Gracefully stop a running warm daemon if present (returns `true` if a daemon acknowledged).
+pub async fn try_drain(data_dir: &Path) -> bool {
+    let req = IpcRequest {
+        build_id: BUILD_ID.to_string(),
+        agent: "cli".to_string(),
+        method: "__drain".to_string(),
+        params: serde_json::json!({}),
+    };
+    try_send_once(data_dir, &req).await.is_ok()
+}
+
+/// Ask an already-running warm daemon to reload its in-memory VectorPool & ETag from SQLite.
+pub async fn try_reload(data_dir: &Path) -> bool {
+    let req = IpcRequest {
+        build_id: BUILD_ID.to_string(),
+        agent: "cli".to_string(),
+        method: "__reload".to_string(),
+        params: serde_json::json!({}),
+    };
+    try_send_once(data_dir, &req)
+        .await
+        .map(|r| r.ok)
+        .unwrap_or(false)
+}
+
+/// Spawn a detached background daemon (public for `memory daemon start|restart`).
+pub fn spawn_daemon_detached(
     data_dir: &Path,
     semantic: bool,
     model: Option<&str>,
     http_port: Option<u16>,
 ) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--data-dir").arg(data_dir);
+    let mut args: Vec<String> = vec![
+        "--data-dir".to_string(),
+        data_dir.to_string_lossy().into_owned(),
+    ];
     if !semantic {
-        cmd.arg("--no-semantic");
+        args.push("--no-semantic".to_string());
     }
     if let Some(m) = model {
-        cmd.arg("--model").arg(m);
+        args.push("--model".to_string());
+        args.push(m.to_string());
     }
     if let Some(port) = http_port {
-        cmd.arg("--http-port").arg(port.to_string());
+        args.push("--http-port".to_string());
+        args.push(port.to_string());
     }
-    cmd.arg("daemon");
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    args.push("daemon".to_string());
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        win_spawn::spawn_no_inherit(&exe, &args)
     }
 
-    cmd.spawn()?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win_spawn {
+    use crate::core::{MemoryError, Result};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: isize,
+        h_std_output: isize,
+        h_std_error: isize,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: isize,
+        h_thread: isize,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const core::ffi::c_void,
+            lp_thread_attributes: *const core::ffi::c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const core::ffi::c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty()
+            && !arg
+                .chars()
+                .any(|c| matches!(c, ' ' | '\t' | '"' | '\n' | '\r'))
+        {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Spawn a Windows process with `bInheritHandles = FALSE` so PowerShell stdout capture pipes
+    /// are never inherited by the background daemon.
+    pub fn spawn_no_inherit(exe: &Path, args: &[String]) -> Result<()> {
+        let app_wide = to_wide_null(exe.as_os_str());
+        let mut cmdline = quote_arg(&exe.to_string_lossy());
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_arg(a));
+        }
+        let mut cmd_wide = to_wide_null(OsStr::new(&cmdline));
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: std::ptr::null_mut(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: 0,
+            h_std_output: 0,
+            h_std_error: 0,
+        };
+        let mut pi = ProcessInformation {
+            h_process: 0,
+            h_thread: 0,
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        let ok = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // bInheritHandles = FALSE
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(MemoryError::Io(std::io::Error::last_os_error()));
+        }
+        unsafe {
+            if pi.h_thread != 0 {
+                CloseHandle(pi.h_thread);
+            }
+            if pi.h_process != 0 {
+                CloseHandle(pi.h_process);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run the single-instance warm daemon serving local IPC + optional loopback HTTP (MCP Streamable HTTP + REST/OpenAPI).
@@ -240,6 +492,14 @@ pub async fn run_daemon(
         .name(name)
         .create_tokio()
         .map_err(|e| MemoryError::Internal(format!("failed to bind local IPC: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            socket_file_path(&data_dir),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
 
     // Optional loopback HTTP server (MCP Streamable HTTP + REST + OpenAPI 3.1)
     if let Some(port) = http_port {
@@ -373,9 +633,16 @@ async fn write_ipc_reply<W: AsyncWriteExt + Unpin>(
 
 fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("old.exe");
+        let mut old_os = exe.as_os_str().to_os_string();
+        old_os.push(".old");
+        let old = PathBuf::from(old_os);
         if old.exists() {
             let _ = std::fs::remove_file(old);
+        }
+        // Also sweep legacy v0.1.0 `.old.exe` suffix if present
+        let legacy = exe.with_extension("old.exe");
+        if legacy != exe && legacy.exists() {
+            let _ = std::fs::remove_file(legacy);
         }
     }
 }

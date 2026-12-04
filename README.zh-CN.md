@@ -4,7 +4,7 @@
 
 **人类的笔记需要散文与文件夹，但 AI 的长期记忆不需要。**
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_个深模块原语-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -78,27 +78,21 @@ flowchart LR
 
 ### 1. 安装
 
-**方式 A：直接下载预编译单文件二进制（推荐，内置本地 ONNX 跨语言语义检索）**
-
-前往 [GitHub Releases](https://github.com/stone1524/memory/releases/latest) 下载对应平台产物并对照 `SHA256SUMS.txt` 校验：
+**方式 A：一行脚本安装（推荐，内置 Fail-Closed SHA-256 校验 + 自动写入 PATH + 本地 ONNX 语义检索）**
 
 ```powershell
 # Windows (PowerShell)
-Invoke-WebRequest -Uri "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-pc-windows-msvc.exe" -OutFile "memory.exe"
+irm https://raw.githubusercontent.com/stone1524/memory/main/install.ps1 | iex
 ```
 
 ```bash
-# Linux (x86_64)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-unknown-linux-gnu" -o memory && chmod +x memory
-
-# macOS (Apple Silicon)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-aarch64-apple-darwin" -o memory && chmod +x memory
-
-# macOS (Intel)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-apple-darwin" -o memory && chmod +x memory
+# macOS (Apple Silicon / Intel) & Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/stone1524/memory/main/install.sh | sh
 ```
 
-**方式 B：从源码编译（Rust 1.85+）**
+**方式 B：手动下载或源码编译（Rust 1.85+）**
+
+可直接在 [GitHub Releases](https://github.com/stone1524/memory/releases/latest) 下载各平台单文件二进制（附 `SHA256SUMS.txt`），或本地编译：
 
 ```bash
 git clone https://github.com/stone1524/memory.git
@@ -106,17 +100,20 @@ cd memory
 cargo build --release
 ```
 
-### 2. 一键接入所有 AI 客户端
+### 2. 一键接入所有 AI 客户端（MCP + CLI 双一等公民）
 
 ```bash
-# 自动写入本机已安装客户端的 MCP 配置、紧凑 SKILL.md 与 HTTP/OpenAPI 连接信息
+# 默认 MCP 模式（4 个深原语，延迟最低、零 Shell 引号转义坑）
 memory connect --target all
 
-# 或仅接入指定客户端
-memory connect --target antigravity --target zcode --target codex --target claude --target cursor --target windsurf
+# 零 Schema 占用 CLI 模式（0 MCP Schema Token！自动清理旧 MCP 条目并写入各端原生 SKILL/AGENTS/rules）
+memory connect --target all --mode cli
+
+# 混合模式（日常走 MCP 热路径，批量/管道/运维走 CLI）
+memory connect --target antigravity --target zcode --target codex --target claude --target cursor --mode hybrid
 ```
 
-接入完成后**重启对应 AI 客户端**即可生效。
+接入完成后**重启对应 AI 客户端**即可生效；所选模式会持久化在 `connect-state.json`，后续执行 `memory upgrade` 不会覆盖你的模式。
 
 ---
 
@@ -135,33 +132,36 @@ memory connect --target antigravity --target zcode --target codex --target claud
 - **中英文跨语言混合检索**：
   - 用英文问也能精准命中中文规则（反之亦然），由本地 `multilingual-e5-small` ONNX + FTS5 RRF 混合驱动。
 
-### 2. 命令行（CLI）高频速查
+### 2. 一等公民 CLI 高频速查
 
-可通过 `MEMORY_DATA_DIR` 指定数据目录（省略时默认使用系统本地应用数据目录）：
+所有命令默认输出单行紧凑 JSON；可传 `--format tsv` 供 Shell 管道极致省 Token，或 `--format pretty` 便于人工调试。所有写入命令支持 `--stdin`（自动兼容 UTF-8 与 Windows PowerShell GBK 管道）及 `--file <path>`：
 
 ```bash
-# 会话启动快照（后续携带 --etag 触发 0-SQL 秒跳过）
-memory boot
+# 会话启动快照与 L0 核心槽读写
 memory boot --etag <etag>
+memory l0 get
+memory l0 set persona --stdin
 
-# 按 Token 预算自动贪心装箱的跨语言混合召回
-memory recall "SQLite 冷热归档架构" --budget 600
-memory recall "privacy protection" --scope proj:secondbrain --hist   # --hist 可穿透查询被替代的历史
+# 按 Token 预算装箱的跨语言混合召回 & 按 ID 直查
+memory recall "SQLite 冷热归档架构" --budget 600 --format tsv
+memory recall "privacy protection" --scope proj:secondbrain --kind rule,decision --hist
+memory get c_9x4k2m1a c_3b7d8e2f
 
-# 写入高密度原子命题（kind 支持: rule | decision | pitfall | workflow | fact）
+# 原子写入（行内文本 / --stdin / --file / 批量 --json）
 memory commit "实时记忆内核采用单文件 SQLite WAL + 按年冷分片归档。" \
-  --kind decision --scope proj:memory --tags rust,sqlite
+  --kind decision --scope proj:memory --tags rust,sqlite --sup c_old12345
+echo "多行或中文规则" | memory commit --stdin --kind rule --scope global
 
-# 写入新规则并替代旧命题 ID
-memory commit "本地接口端口统一改为 8080。" --kind rule --scope proj:api --sup c_old12345
+# 乐观锁修订、可逆软失效（零物理删除）与热/冷库一键恢复
+memory set c_9x4k2m1a --ver a1b2c3d4 "修订后的规则正文"      # 或显式 --force（审计留痕）
+memory inval c_9x4k2m1a:a1b2c3d4 --reason "已替代"           # 批量支持多组 id:ver 或 --force
+memory restore c_9x4k2m1a                                    # 或 --batch <batch_id>
+memory episode --file ./session-notes.txt                    # 投递原始片段进 L2 待蒸馏队列
 
-# 原始批量 JSON 提交（支持 add / set / inval / restore / l0_set / episode）
-memory commit --json '{"ops":[{"op":"l0_set","slot":"persona","c":"偏爱极简 Rust 与零外部依赖方案。"}]}'
-
-# 查看引擎状态、校验 SHA-256 审计链完整性、执行日常冷归档维护
-memory ops status
-memory ops verify-audit
-memory ops nightly
+# 一键体检、原地增量补齐 ONNX 向量与跨平台守护进程管理
+memory doctor
+memory ops status && memory ops verify-audit && memory ops reindex && memory ops nightly
+memory daemon status | memory daemon start | memory daemon stop | memory daemon restart
 ```
 
 ### 3. 全生态 HTTP / MCP Streamable HTTP / OpenAPI 3.1 接入

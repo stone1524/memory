@@ -1,27 +1,44 @@
-//! `memory` — Zero-prose, cross-platform Rust memory kernel for AI agents.
+//! `memory` — Zero-prose, cross-platform Rust memory kernel for AI agents (MCP + CLI first-class).
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use memory::backup::{
     create_encrypted_backup, export_memory, import_obsidian_vault, restore_encrypted_backup,
 };
 use memory::core::{
-    BUILD_ID, BootReq, ClaimKind, CommitOp, CommitReq, OpsAction, OpsReq, RecallReq,
+    BUILD_ID, BootReq, ClaimKind, CommitOp, CommitReq, MemoryError, OpsAction, OpsReq, RecallReq,
+    Result, VERSION,
 };
 use memory::engine::MemoryEngine;
-use memory::ipc::{DEFAULT_IDLE_SLEEP_SECS, IpcRequest, run_daemon, send_or_spawn};
-use memory::northbound::connector::connect_clients;
+use memory::ipc::{
+    DEFAULT_IDLE_SLEEP_SECS, IpcRequest, normalize_data_dir_key, run_daemon, send_or_spawn,
+    spawn_daemon_detached, try_drain, try_ping, try_reload,
+};
+use memory::northbound::connector::{ConnectMode, connect_clients_with_mode, load_connect_state};
 use memory::northbound::mcp::run_mcp_stdio;
 use memory::search::build_embedder;
 use memory::southbound::{LlmConfig, run_distill_batch};
 use memory::store::Store;
 use memory::upgrade::run_self_upgrade;
+use serde_json::{Value, json};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    /// Compact 1-line JSON (AI-first default)
+    Json,
+    /// Tab-separated flat rows (minimum tokens for shell pipes)
+    Tsv,
+    /// Indented JSON for human debugging
+    Pretty,
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "memory",
     version,
-    about = "Zero-prose, ultra-fast Rust memory kernel for AI agents (MCP stdio/HTTP + OpenAPI + CLI)"
+    about = "Zero-prose, ultra-fast Rust memory kernel for AI agents (MCP stdio/HTTP + OpenAPI + First-Class CLI)"
 )]
 struct Cli {
     /// Directory storing brain.db, cold/archive-YYYY.db, models/, and snapshots/
@@ -49,8 +66,41 @@ struct Cli {
     #[arg(long, global = true, env = "MEMORY_HTTP_PORT", default_value_t = 47321)]
     http_port: u16,
 
+    /// Output format (`json` compact 1-line default, `tsv`, or `pretty`)
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonAction {
+    /// Start detached background warm daemon if not already running
+    Start,
+    /// Gracefully stop running warm daemon
+    Stop,
+    /// Check warm daemon status without spawning one
+    Status,
+    /// Gracefully drain and restart warm daemon
+    Restart,
+}
+
+#[derive(Subcommand, Debug)]
+enum L0Action {
+    /// Read all L0 working memory slots (or one specific slot)
+    Get { slot: Option<String> },
+    /// Set an L0 working memory slot (`persona`, `rules`, `focus`)
+    Set {
+        slot: String,
+        text: Option<String>,
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        ver: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -58,8 +108,10 @@ enum Commands {
     /// Start thin <3ms MCP stdio server forwarding to the single warm local daemon
     Stdio,
 
-    /// Run the single-instance warm daemon (local IPC + loopback MCP Streamable HTTP & REST/OpenAPI)
+    /// Run foreground daemon (default) or manage background warm daemon (`start|stop|status|restart`)
     Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
         /// Auto-sleep after idle seconds (default 1800s = 30m; 0 disables)
         #[arg(long, default_value_t = DEFAULT_IDLE_SLEEP_SECS)]
         idle_secs: u64,
@@ -68,7 +120,7 @@ enum Commands {
         no_http: bool,
     },
 
-    /// L0 boot snapshot (supports --etag for 19-byte 0-SQL skip)
+    /// L0 boot snapshot (supports --etag for 32-byte 0-SQL skip)
     Boot {
         #[arg(long)]
         etag: Option<String>,
@@ -76,42 +128,128 @@ enum Commands {
         scope: Option<String>,
     },
 
-    /// Hybrid FTS5 + INT8 ONNX recall packed to token budget
+    /// Hybrid FTS5 + local ONNX recall packed to token budget
     Recall {
         /// Free-text query (omit for structured filter-only query)
         query: Option<String>,
         #[arg(long)]
         scope: Option<String>,
+        /// Filter by cognitive kind (repeatable or comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        /// Filter requiring all listed tags (repeatable or comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        tag: Vec<String>,
         #[arg(long, default_value_t = 800)]
         budget: u32,
+        /// Graph expansion hops (`0` or `1`, default `1`)
+        #[arg(long)]
+        hop: Option<u8>,
         #[arg(long, default_value_t = false)]
         hist: bool,
     },
 
-    /// Quick atomic claim add or raw JSON CommitReq via --json
+    /// Direct lookup of one or more claims by compact ID (`c_xxxxxxxx`)
+    Get {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        hist: bool,
+    },
+
+    /// Quick atomic claim add (supports --stdin / --file) or raw JSON CommitReq via --json
     Commit {
-        /// Claim text (when using quick CLI mode)
+        /// Claim text (pass `-` or `--stdin` to read from stdin)
         claim: Option<String>,
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
         #[arg(long, default_value = "fact")]
         kind: String,
         #[arg(long, default_value = "global")]
         scope: String,
-        #[arg(long)]
+        #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_delimiter = ',')]
         sup: Vec<String>,
+        /// Optional TTL in seconds
+        #[arg(long)]
+        ttl: Option<i64>,
         /// Raw CommitReq JSON string (e.g. '{"ops":[...]}')
         #[arg(long)]
         json: Option<String>,
     },
 
-    /// Engine ops: status | queue | batches | verify-audit | nightly
+    /// Update an existing claim under optimistic version lock (`--ver <8-hex>` or explicit `--force`)
+    Set {
+        id: String,
+        claim: Option<String>,
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        ver: Option<String>,
+        /// Fetch current version automatically before writing (for human/script convenience; audited)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+    },
+
+    /// Reversible soft-invalidation (single `<id> --ver <v>`, batch `<id:ver>...`, or `--force`)
+    Inval {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        ver: Option<String>,
+        /// Fetch current version(s) automatically before invalidating (audited)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Restore previously invalidated or cold-archived claim ID(s) or an archive batch
+    Restore {
+        ids: Vec<String>,
+        #[arg(long)]
+        batch: Option<String>,
+    },
+
+    /// Read or write L0 core working memory slots (`persona`, `rules`, `focus`)
+    L0 {
+        #[command(subcommand)]
+        action: L0Action,
+    },
+
+    /// Queue raw episode context into L2 for off-hot-path async LLM distillation
+    Episode {
+        text: Option<String>,
+        #[arg(long, default_value_t = false)]
+        stdin: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+
+    /// Engine ops: status | queue | batches | verify-audit | nightly | reindex | reindex-all
     Ops { action: String },
 
-    /// Register memory MCP/SKILL/OpenAPI across AI clients (antigravity|zcode|codex|claude|cursor|windsurf|http|all)
+    /// One-command diagnostics: binary, PATH, IPC/HTTP daemon, vector coverage, audit chain, clients
+    Doctor,
+
+    /// Register memory across AI clients (`--mode mcp|cli|hybrid`)
     Connect {
         #[arg(long, default_value = "all")]
         target: Vec<String>,
+        /// Integration mode: `mcp` (default), `cli` (0 MCP schema tokens), or `hybrid`
+        #[arg(long, default_value = "mcp")]
+        mode: String,
         #[arg(long, default_value_t = false)]
         refresh_installed: bool,
         #[arg(long, default_value_t = false)]
@@ -132,7 +270,7 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
-    /// Decrypt, AEAD-verify, and restore a `.sbk` snapshot
+    /// Decrypt, AEAD-verify, and restore a `.sbk` snapshot (auto-drains running daemon first)
     RestoreSnapshot {
         snapshot: PathBuf,
         #[arg(long, env = "MEMORY_BACKUP_KEY")]
@@ -150,7 +288,7 @@ enum Commands {
     /// Cleanly migrate active notes from a legacy Obsidian vault (hard-skips 95_Private & 98_Archive)
     ImportVault { vault: PathBuf },
 
-    /// Check or apply signed GitHub Release self-upgrade (Windows-safe hot replace)
+    /// Check or apply signed GitHub Release self-upgrade (fail-closed SHA-256 + Windows-safe replace)
     Upgrade {
         #[arg(long, default_value_t = false)]
         check: bool,
@@ -165,14 +303,169 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
-fn open_engine(
-    data_dir: &Path,
-    semantic: bool,
-    model: Option<&str>,
-) -> memory::core::Result<MemoryEngine> {
+fn open_engine(data_dir: &Path, semantic: bool, model: Option<&str>) -> Result<MemoryEngine> {
     let store = Store::open(data_dir)?;
     let embedder = build_embedder(semantic, model, data_dir.join("models"));
     MemoryEngine::open(store, embedder)
+}
+
+fn parse_kind(s: &str) -> Result<ClaimKind> {
+    match s.trim().to_lowercase().as_str() {
+        "rule" => Ok(ClaimKind::Rule),
+        "decision" => Ok(ClaimKind::Decision),
+        "pitfall" => Ok(ClaimKind::Pitfall),
+        "workflow" => Ok(ClaimKind::Workflow),
+        "fact" => Ok(ClaimKind::Fact),
+        other => Err(MemoryError::InvalidArgs(format!(
+            "invalid kind '{other}': expected rule | decision | pitfall | workflow | fact"
+        ))),
+    }
+}
+
+fn decode_text_bytes(raw: &[u8]) -> Result<String> {
+    let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    if let Ok(s) = std::str::from_utf8(stripped) {
+        return Ok(s.to_string());
+    }
+    #[cfg(windows)]
+    {
+        win_acp_to_utf8(stripped)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(MemoryError::InvalidArgs(
+            "input is not valid UTF-8 text".into(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn win_acp_to_utf8(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len())
+        .map_err(|_| MemoryError::InvalidArgs("input too large".into()))?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return Err(MemoryError::InvalidArgs(
+            "input is neither valid UTF-8 nor valid system ANSI/GBK text".into(),
+        ));
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return Err(MemoryError::InvalidArgs(
+            "failed to decode ANSI/GBK stdin bytes".into(),
+        ));
+    }
+    Ok(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+fn read_text_input(
+    inline: Option<String>,
+    stdin_flag: bool,
+    file: Option<PathBuf>,
+) -> Result<Option<String>> {
+    if let Some(path) = file {
+        let raw = std::fs::read(&path)?;
+        return Ok(Some(decode_text_bytes(&raw)?.trim_end().to_string()));
+    }
+    let use_stdin = stdin_flag || inline.as_deref() == Some("-");
+    if use_stdin {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        return Ok(Some(decode_text_bytes(&buf)?.trim_end().to_string()));
+    }
+    Ok(inline)
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn print_output(val: &Value, format: OutputFormat) {
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string(val).unwrap_or_default());
+        }
+        OutputFormat::Pretty => {
+            println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        }
+        OutputFormat::Tsv => {
+            if let Some(hits) = val.get("h").and_then(|v| v.as_array()) {
+                for h in hits {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        h["i"].as_str().unwrap_or(""),
+                        h["v"].as_str().unwrap_or(""),
+                        h["k"].as_str().unwrap_or(""),
+                        h["s"].as_str().unwrap_or(""),
+                        sanitize_tsv(h["c"].as_str().unwrap_or(""))
+                    );
+                }
+            } else if let Some(l0) = val.get("l0").and_then(|v| v.as_object()) {
+                for (slot, content) in l0 {
+                    println!("{slot}\t{}", sanitize_tsv(content.as_str().unwrap_or("")));
+                }
+            } else if let Some(res) = val.get("res").and_then(|v| v.as_array()) {
+                for r in res {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        r["op"].as_str().unwrap_or(""),
+                        r["i"].as_str().unwrap_or(""),
+                        r["v"].as_str().unwrap_or(""),
+                        r["dedup"].as_bool().unwrap_or(false)
+                    );
+                }
+            } else if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if item.get("target").is_some() {
+                        println!(
+                            "{}\t{}\t{}",
+                            item["target"].as_str().unwrap_or(""),
+                            item["status"].as_str().unwrap_or(""),
+                            item["path"].as_str().unwrap_or("")
+                        );
+                    } else {
+                        println!("{}", serde_json::to_string(item).unwrap_or_default());
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string(val).unwrap_or_default());
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -196,7 +489,74 @@ async fn main() {
     }
 }
 
-async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> memory::core::Result<()> {
+struct IpcCtx<'a> {
+    data_dir: &'a Path,
+    agent: &'a str,
+    semantic: bool,
+    model: Option<&'a str>,
+    http_port: Option<u16>,
+    format: OutputFormat,
+}
+
+async fn ipc_call(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<Value> {
+    let req = IpcRequest {
+        build_id: BUILD_ID.to_string(),
+        agent: ctx.agent.to_string(),
+        method: method.to_string(),
+        params,
+    };
+    let resp = send_or_spawn(ctx.data_dir, req, ctx.semantic, ctx.model, ctx.http_port).await?;
+    if resp.ok {
+        Ok(resp.data.unwrap_or_default())
+    } else {
+        eprintln!(
+            "{}",
+            serde_json::to_string(&resp.error.unwrap_or_default()).unwrap_or_default()
+        );
+        std::process::exit(1);
+    }
+}
+
+async fn ipc_print(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<()> {
+    let data = ipc_call(ctx, method, params).await?;
+    print_output(&data, ctx.format);
+    Ok(())
+}
+
+async fn fetch_versions_for_ids(
+    ctx: &IpcCtx<'_>,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let params = serde_json::to_value(RecallReq {
+        ids: Some(ids.to_vec()),
+        budget: Some(16_000),
+        hop: Some(0),
+        hist: Some(false),
+        ..Default::default()
+    })
+    .unwrap_or_default();
+    let data = ipc_call(ctx, "mem_recall", params).await?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(hits) = data.get("h").and_then(|v| v.as_array()) {
+        for h in hits {
+            if let (Some(i), Some(v)) = (h["i"].as_str(), h["v"].as_str()) {
+                map.insert(i.to_string(), v.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
+    let ctx = IpcCtx {
+        data_dir: &data_dir,
+        agent: &cli.agent,
+        semantic,
+        model: cli.model.as_deref(),
+        http_port: Some(cli.http_port),
+        format: cli.format,
+    };
+
     match cli.command {
         Commands::Stdio => {
             run_mcp_stdio(
@@ -208,96 +568,364 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> memory::core::Resul
             )
             .await
         }
-        Commands::Daemon { idle_secs, no_http } => {
-            let engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+        Commands::Daemon {
+            action,
+            idle_secs,
+            no_http,
+        } => {
             let port = if no_http { None } else { Some(cli.http_port) };
-            run_daemon(data_dir, engine, idle_secs, port).await
+            match action {
+                None => {
+                    let engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+                    run_daemon(data_dir, engine, idle_secs, port).await
+                }
+                Some(DaemonAction::Status) => {
+                    let out = match try_ping(&data_dir).await {
+                        Ok(resp) => json!({
+                            "running": true,
+                            "data_dir": normalize_data_dir_key(&data_dir),
+                            "daemon": resp.data.unwrap_or_default()
+                        }),
+                        Err(_) => json!({
+                            "running": false,
+                            "data_dir": normalize_data_dir_key(&data_dir)
+                        }),
+                    };
+                    print_output(&out, cli.format);
+                    Ok(())
+                }
+                Some(DaemonAction::Stop) => {
+                    let stopped = try_drain(&data_dir).await;
+                    print_output(
+                        &json!({"stopped": stopped, "data_dir": normalize_data_dir_key(&data_dir)}),
+                        cli.format,
+                    );
+                    Ok(())
+                }
+                Some(DaemonAction::Start) => {
+                    if let Ok(resp) = try_ping(&data_dir).await {
+                        print_output(
+                            &json!({"started": false, "already_running": true, "daemon": resp.data.unwrap_or_default()}),
+                            cli.format,
+                        );
+                        return Ok(());
+                    }
+                    spawn_daemon_detached(&data_dir, semantic, cli.model.as_deref(), port)?;
+                    for _ in 0..40 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        if let Ok(resp) = try_ping(&data_dir).await {
+                            print_output(
+                                &json!({"started": true, "daemon": resp.data.unwrap_or_default()}),
+                                cli.format,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    Err(MemoryError::Internal(
+                        "timed out waiting for daemon to start".into(),
+                    ))
+                }
+                Some(DaemonAction::Restart) => {
+                    let drained = try_drain(&data_dir).await;
+                    if drained {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    spawn_daemon_detached(&data_dir, semantic, cli.model.as_deref(), port)?;
+                    for _ in 0..40 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        if let Ok(resp) = try_ping(&data_dir).await {
+                            print_output(
+                                &json!({"restarted": true, "drained_previous": drained, "daemon": resp.data.unwrap_or_default()}),
+                                cli.format,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    Err(MemoryError::Internal(
+                        "timed out waiting for restarted daemon".into(),
+                    ))
+                }
+            }
         }
         Commands::Boot { etag, scope } => {
             let params = serde_json::to_value(BootReq { etag, scope }).unwrap_or_default();
-            ipc_print(
-                &data_dir,
-                &cli.agent,
-                "mem_boot",
-                params,
-                semantic,
-                cli.model.as_deref(),
-                Some(cli.http_port),
-            )
-            .await
+            ipc_print(&ctx, "mem_boot", params).await
         }
         Commands::Recall {
             query,
             scope,
+            kind,
+            tag,
             budget,
+            hop,
             hist,
         } => {
+            let kinds = if kind.is_empty() {
+                None
+            } else {
+                let mut parsed = Vec::with_capacity(kind.len());
+                for k in kind {
+                    parsed.push(parse_kind(&k)?);
+                }
+                Some(parsed)
+            };
+            let tags = if tag.is_empty() { None } else { Some(tag) };
             let params = serde_json::to_value(RecallReq {
                 q: query,
                 scope,
+                kinds,
+                tags,
+                ids: None,
                 budget: Some(budget),
+                hop,
+                hist: Some(hist),
+            })
+            .unwrap_or_default();
+            ipc_print(&ctx, "mem_recall", params).await
+        }
+        Commands::Get { ids, hist } => {
+            let params = serde_json::to_value(RecallReq {
+                ids: Some(ids),
+                budget: Some(16_000),
+                hop: Some(1),
                 hist: Some(hist),
                 ..Default::default()
             })
             .unwrap_or_default();
-            ipc_print(
-                &data_dir,
-                &cli.agent,
-                "mem_recall",
-                params,
-                semantic,
-                cli.model.as_deref(),
-                Some(cli.http_port),
-            )
-            .await
+            ipc_print(&ctx, "mem_recall", params).await
         }
         Commands::Commit {
             claim,
+            stdin,
+            file,
             kind,
             scope,
             tags,
             sup,
-            json,
+            ttl,
+            json: raw_json_opt,
         } => {
-            let req: CommitReq = if let Some(raw_json) = json {
+            let req: CommitReq = if let Some(raw_json) = raw_json_opt {
                 serde_json::from_str(&raw_json)
-                    .map_err(|e| memory::core::MemoryError::InvalidArgs(e.to_string()))?
+                    .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?
             } else {
-                let text = claim.ok_or_else(|| {
-                    memory::core::MemoryError::InvalidArgs("provide claim text or --json".into())
+                let text = read_text_input(claim, stdin, file)?.ok_or_else(|| {
+                    MemoryError::InvalidArgs(
+                        "provide claim text, `--stdin`, `--file <path>`, or `--json`".into(),
+                    )
                 })?;
-                let k = match kind.to_lowercase().as_str() {
-                    "rule" => ClaimKind::Rule,
-                    "decision" => ClaimKind::Decision,
-                    "pitfall" => ClaimKind::Pitfall,
-                    "workflow" => ClaimKind::Workflow,
-                    _ => ClaimKind::Fact,
-                };
+                if text.trim().is_empty() {
+                    return Err(MemoryError::InvalidArgs(
+                        "claim text cannot be empty".into(),
+                    ));
+                }
                 CommitReq {
                     ops: vec![CommitOp::Add {
-                        k,
+                        k: parse_kind(&kind)?,
                         s: scope,
                         c: text,
                         tags,
                         sup,
                         dep: Vec::new(),
                         rel: Vec::new(),
-                        ttl_s: None,
+                        ttl_s: ttl,
                         conf: None,
                     }],
                 }
             };
             let params = serde_json::to_value(req).unwrap_or_default();
-            ipc_print(
-                &data_dir,
-                &cli.agent,
-                "mem_commit",
-                params,
-                semantic,
-                cli.model.as_deref(),
-                Some(cli.http_port),
-            )
-            .await
+            ipc_print(&ctx, "mem_commit", params).await
+        }
+        Commands::Set {
+            id,
+            claim,
+            stdin,
+            file,
+            ver,
+            force,
+            kind,
+            scope,
+            tags,
+        } => {
+            let text = read_text_input(claim, stdin, file)?;
+            let parsed_kind = match kind {
+                Some(k) => Some(parse_kind(&k)?),
+                None => None,
+            };
+            if text.is_none() && parsed_kind.is_none() && scope.is_none() && tags.is_none() {
+                return Err(MemoryError::InvalidArgs(
+                    "provide at least one field to update (text / --stdin / --file / --kind / --scope / --tags)".into(),
+                ));
+            }
+            let resolved_ver = if let Some(v) = ver {
+                v
+            } else if force {
+                let map = fetch_versions_for_ids(&ctx, std::slice::from_ref(&id)).await?;
+                map.get(&id)
+                    .cloned()
+                    .ok_or_else(|| MemoryError::NotFound(format!("active claim not found: {id}")))?
+            } else {
+                return Err(MemoryError::InvalidArgs(
+                    "pass `--ver <8-hex>` (or explicit `--force`)".into(),
+                ));
+            };
+            let req = CommitReq {
+                ops: vec![CommitOp::Set {
+                    i: id,
+                    v: resolved_ver,
+                    c: text,
+                    k: parsed_kind,
+                    s: scope,
+                    tags,
+                    conf: None,
+                }],
+            };
+            let params = serde_json::to_value(req).unwrap_or_default();
+            ipc_print(&ctx, "mem_commit", params).await
+        }
+        Commands::Inval {
+            targets,
+            ver,
+            force,
+            reason,
+        } => {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if force {
+                let ids: Vec<String> = targets
+                    .iter()
+                    .map(|t| t.split(':').next().unwrap_or(t).to_string())
+                    .collect();
+                let map = fetch_versions_for_ids(&ctx, &ids).await?;
+                for id in ids {
+                    let v = map.get(&id).cloned().ok_or_else(|| {
+                        MemoryError::NotFound(format!("active claim not found: {id}"))
+                    })?;
+                    pairs.push((id, v));
+                }
+            } else if targets.len() == 1 && !targets[0].contains(':') {
+                let v = ver.ok_or_else(|| {
+                    MemoryError::InvalidArgs(
+                        "pass `--ver <8-hex>`, `<id>:<ver>`, or explicit `--force`".into(),
+                    )
+                })?;
+                pairs.push((targets[0].clone(), v));
+            } else {
+                if ver.is_some() && targets.len() > 1 {
+                    return Err(MemoryError::InvalidArgs(
+                        "each claim has a unique 8-hex version; for multiple IDs pass `<id>:<ver>` pairs or `--force`".into(),
+                    ));
+                }
+                for t in targets {
+                    let Some((id, v)) = t.split_once(':') else {
+                        return Err(MemoryError::InvalidArgs(format!(
+                            "missing version lock on '{t}'; use `<id>:<8-hex>` or `--force`"
+                        )));
+                    };
+                    pairs.push((id.to_string(), v.to_string()));
+                }
+            }
+
+            let effective_reason = if force {
+                Some(match reason {
+                    Some(r) => format!("[forced] {r}"),
+                    None => "[forced]".into(),
+                })
+            } else {
+                reason
+            };
+            let ops = pairs
+                .into_iter()
+                .map(|(i, v)| CommitOp::Inval {
+                    i,
+                    v,
+                    reason: effective_reason.clone(),
+                })
+                .collect();
+            let params = serde_json::to_value(CommitReq { ops }).unwrap_or_default();
+            ipc_print(&ctx, "mem_commit", params).await
+        }
+        Commands::Restore { ids, batch } => {
+            let mut ops = Vec::new();
+            if let Some(b) = batch {
+                ops.push(CommitOp::Restore {
+                    i: None,
+                    batch: Some(b),
+                });
+            }
+            for id in ids {
+                ops.push(CommitOp::Restore {
+                    i: Some(id),
+                    batch: None,
+                });
+            }
+            if ops.is_empty() {
+                return Err(MemoryError::InvalidArgs(
+                    "provide one or more claim IDs or `--batch <batch_id>`".into(),
+                ));
+            }
+            let params = serde_json::to_value(CommitReq { ops }).unwrap_or_default();
+            ipc_print(&ctx, "mem_commit", params).await
+        }
+        Commands::L0 { action } => match action {
+            L0Action::Get { slot } => {
+                let data = ipc_call(
+                    &ctx,
+                    "mem_boot",
+                    serde_json::to_value(BootReq::default()).unwrap_or_default(),
+                )
+                .await?;
+                if let Some(slot_name) = slot {
+                    let mut filtered = serde_json::Map::new();
+                    if let Some(val) = data
+                        .get("l0")
+                        .and_then(|m| m.get(&slot_name))
+                        .and_then(|v| v.as_str())
+                    {
+                        filtered.insert(slot_name, Value::String(val.to_string()));
+                    }
+                    print_output(&json!({"u": 1, "e": data["e"], "l0": filtered}), cli.format);
+                } else {
+                    print_output(
+                        &json!({"u": 1, "e": data["e"], "l0": data["l0"]}),
+                        cli.format,
+                    );
+                }
+                Ok(())
+            }
+            L0Action::Set {
+                slot,
+                text,
+                stdin,
+                file,
+                ver,
+            } => {
+                let content = read_text_input(text, stdin, file)?.ok_or_else(|| {
+                    MemoryError::InvalidArgs(
+                        "provide L0 slot text, `--stdin`, or `--file <path>`".into(),
+                    )
+                })?;
+                let req = CommitReq {
+                    ops: vec![CommitOp::L0Set {
+                        slot,
+                        c: content,
+                        v: ver,
+                    }],
+                };
+                let params = serde_json::to_value(req).unwrap_or_default();
+                ipc_print(&ctx, "mem_commit", params).await
+            }
+        },
+        Commands::Episode { text, stdin, file } => {
+            let raw = read_text_input(text, stdin, file)?.ok_or_else(|| {
+                MemoryError::InvalidArgs(
+                    "provide episode text, `--stdin`, or `--file <path>`".into(),
+                )
+            })?;
+            let req = CommitReq {
+                ops: vec![CommitOp::Episode { raw }],
+            };
+            let params = serde_json::to_value(req).unwrap_or_default();
+            ipc_print(&ctx, "mem_commit", params).await
         }
         Commands::Ops { action } => {
             let act = match action.to_lowercase().as_str() {
@@ -306,112 +934,192 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> memory::core::Resul
                 "batches" => OpsAction::Batches,
                 "verify-audit" | "verify_audit" => OpsAction::VerifyAudit,
                 "nightly" => OpsAction::Nightly,
+                "reindex" => OpsAction::Reindex,
+                "reindex-all" | "reindex_all" => OpsAction::ReindexAll,
                 other => {
-                    return Err(memory::core::MemoryError::InvalidArgs(format!(
-                        "unknown ops action: {other}"
+                    return Err(MemoryError::InvalidArgs(format!(
+                        "unknown ops action '{other}': expected status | queue | batches | verify-audit | nightly | reindex | reindex-all"
                     )));
                 }
             };
             let params = serde_json::to_value(OpsReq { act }).unwrap_or_default();
-            ipc_print(
-                &data_dir,
-                &cli.agent,
+            ipc_print(&ctx, "mem_ops", params).await
+        }
+        Commands::Doctor => {
+            let exe = std::env::current_exe().ok();
+            let in_path = check_binary_in_path();
+            let ipc_ping = try_ping(&data_dir).await.ok();
+            let status_data = ipc_call(
+                &ctx,
                 "mem_ops",
-                params,
-                semantic,
-                cli.model.as_deref(),
-                Some(cli.http_port),
+                serde_json::to_value(OpsReq {
+                    act: OpsAction::Status,
+                })
+                .unwrap_or_default(),
             )
             .await
+            .ok();
+            let audit_data = ipc_call(
+                &ctx,
+                "mem_ops",
+                serde_json::to_value(OpsReq {
+                    act: OpsAction::VerifyAudit,
+                })
+                .unwrap_or_default(),
+            )
+            .await
+            .ok();
+            let http_ok = check_http_health(cli.http_port).await;
+            let connect_state = load_connect_state(&data_dir);
+
+            let active = status_data
+                .as_ref()
+                .and_then(|v| v["data"]["active"].as_i64())
+                .unwrap_or(0);
+            let vecs_loaded = status_data
+                .as_ref()
+                .and_then(|v| v["data"]["vecs_loaded"].as_i64())
+                .unwrap_or(0);
+            let audit_ok = audit_data
+                .as_ref()
+                .and_then(|v| v["data"]["ok"].as_bool())
+                .unwrap_or(false);
+            let vector_coverage_ok = !semantic || vecs_loaded >= active;
+            let healthy = audit_ok && status_data.is_some() && vector_coverage_ok;
+
+            let report = json!({
+                "healthy": healthy,
+                "version": VERSION,
+                "build_id": BUILD_ID,
+                "binary": exe.map(|p| p.display().to_string()),
+                "in_path": in_path,
+                "data_dir": normalize_data_dir_key(&data_dir),
+                "daemon_was_warm": ipc_ping.is_some(),
+                "http_health_ok": http_ok,
+                "vector_coverage_ok": vector_coverage_ok,
+                "status": status_data.map(|v| v["data"].clone()),
+                "audit": audit_data.map(|v| v["data"].clone()),
+                "connect_state": connect_state,
+            });
+            print_output(&report, cli.format);
+            Ok(())
         }
         Commands::Connect {
             target,
+            mode,
             refresh_installed,
             dry_run,
         } => {
+            let parsed_mode = ConnectMode::from_str(&mode)?;
             let exe = std::env::current_exe()?;
-            let res = connect_clients(
+            let res = connect_clients_with_mode(
                 &target,
                 &exe,
                 &data_dir,
                 cli.http_port,
+                parsed_mode,
                 refresh_installed,
                 dry_run,
             )?;
-            let out: Vec<serde_json::Value> = res
+            let out: Vec<Value> = res
                 .into_iter()
-                .map(
-                    |r| serde_json::json!({"target": r.target, "path": r.path, "status": r.status}),
-                )
+                .map(|r| json!({"target": r.target, "path": r.path, "status": r.status, "mode": parsed_mode.as_str()}))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            let val = Value::Array(out);
+            print_output(
+                &val,
+                if cli.format == OutputFormat::Json {
+                    OutputFormat::Pretty
+                } else {
+                    cli.format
+                },
+            );
             Ok(())
         }
         Commands::Distill { limit } => {
             let cfg = LlmConfig::from_env()?;
             let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
-            let out = run_distill_batch(&mut engine, &cfg, limit).await?;
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            let mut out = run_distill_batch(&mut engine, &cfg, limit).await?;
+            let reloaded = try_reload(&data_dir).await;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+            }
+            print_output(&out, cli.format);
             Ok(())
         }
         Commands::Backup { key, out } => {
             let store = Store::open(&data_dir)?;
             let rep = create_encrypted_backup(&store, &key, out.as_deref())?;
-            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            print_output(&rep, cli.format);
             Ok(())
         }
         Commands::RestoreSnapshot { snapshot, key } => {
-            let rep = restore_encrypted_backup(&snapshot, &key, &data_dir)?;
-            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            // Drain any warm daemon BEFORE overwriting brain.db so WAL/SHM handles are cleanly released
+            let drained = try_drain(&data_dir).await;
+            if drained {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            let mut rep = restore_encrypted_backup(&snapshot, &key, &data_dir)?;
+            if let Some(obj) = rep.as_object_mut() {
+                obj.insert("daemon_drained".into(), Value::Bool(drained));
+            }
+            print_output(&rep, cli.format);
             Ok(())
         }
         Commands::Export { format, out } => {
             let store = Store::open(&data_dir)?;
             let rep = export_memory(&store, &format, &out)?;
-            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            print_output(&rep, cli.format);
             Ok(())
         }
         Commands::ImportVault { vault } => {
             let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
-            let rep = import_obsidian_vault(&mut engine, &vault)?;
-            println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            let mut rep = import_obsidian_vault(&mut engine, &vault)?;
+            let reloaded = try_reload(&data_dir).await;
+            if let Some(obj) = rep.as_object_mut() {
+                obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+            }
+            print_output(&rep, cli.format);
             Ok(())
         }
         Commands::Upgrade { check } => {
             let rep = run_self_upgrade(&data_dir, cli.http_port, check).await?;
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            print_output(
+                &rep,
+                if cli.format == OutputFormat::Json {
+                    OutputFormat::Pretty
+                } else {
+                    cli.format
+                },
+            );
             Ok(())
         }
     }
 }
 
-async fn ipc_print(
-    data_dir: &Path,
-    agent: &str,
-    method: &str,
-    params: serde_json::Value,
-    semantic: bool,
-    model: Option<&str>,
-    http_port: Option<u16>,
-) -> memory::core::Result<()> {
-    let req = IpcRequest {
-        build_id: BUILD_ID.to_string(),
-        agent: agent.to_string(),
-        method: method.to_string(),
-        params,
-    };
-    let resp = send_or_spawn(data_dir, req, semantic, model, http_port).await?;
-    if resp.ok {
-        println!(
-            "{}",
-            serde_json::to_string(&resp.data.unwrap_or_default()).unwrap_or_default()
-        );
-        Ok(())
+fn check_binary_in_path() -> bool {
+    let bin_name = if cfg!(windows) {
+        "memory.exe"
     } else {
-        eprintln!(
-            "{}",
-            serde_json::to_string(&resp.error.unwrap_or_default()).unwrap_or_default()
-        );
-        std::process::exit(1);
-    }
+        "memory"
+    };
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin_name).is_file())
+}
+
+async fn check_http_health(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
 }

@@ -49,6 +49,113 @@ impl MemoryEngine {
         Ok(())
     }
 
+    /// Reload in-memory generation, boot ETag, and contiguous f16 VectorPool from disk
+    /// (used by IPC `__reload` after out-of-process `distill` or `import-vault`).
+    pub fn reload_from_disk(&mut self) -> Result<serde_json::Value> {
+        self.generation = self.store.generation()?;
+        self.pool = VectorPool::load_from_store(
+            &self.store,
+            self.embedder.model_fingerprint(),
+            self.embedder.dim(),
+        )?;
+        self.boot_etag = compute_boot_etag(&self.store, self.generation)?;
+        Ok(serde_json::json!({
+            "reloaded": true,
+            "etag": self.boot_etag,
+            "gen": self.generation,
+            "vecs_loaded": self.pool.len(),
+            "model": self.embedder.model_fingerprint(),
+        }))
+    }
+
+    /// Backfill missing active claim vectors (`rebuild_all = false`) or recompute all active
+    /// claim vectors (`rebuild_all = true`) using batched ONNX inference.
+    fn reindex_vectors(&mut self, rebuild_all: bool) -> Result<serde_json::Value> {
+        let model_fp = self.embedder.model_fingerprint().to_string();
+        let dim = self.embedder.dim();
+        if !self.embedder.is_semantic() || dim == 0 {
+            return Ok(serde_json::json!({
+                "indexed": 0,
+                "skipped": 0,
+                "vecs_loaded": self.pool.len(),
+                "model": model_fp,
+                "note": "semantic embeddings disabled"
+            }));
+        }
+
+        let now = now_unix();
+        let rows: Vec<(i64, String, String, ClaimKind, String)> = if rebuild_all {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT rowid, id, scope, kind, claim FROM claims
+                 WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > ?1)
+                 ORDER BY rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![now], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    ClaimKind::from_i64(r.get::<_, i64>(3)?),
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            mapped.filter_map(|r| r.ok()).collect()
+        } else {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT c.rowid, c.id, c.scope, c.kind, c.claim
+                 FROM claims c
+                 LEFT JOIN vectors v
+                   ON v.claim_id = c.id AND v.model_fp = ?2 AND v.dim = ?3
+                 WHERE c.invalidated_at IS NULL
+                   AND (c.expires_at IS NULL OR c.expires_at > ?1)
+                   AND v.claim_id IS NULL
+                 ORDER BY c.rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![now, &model_fp, dim as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    ClaimKind::from_i64(r.get::<_, i64>(3)?),
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut indexed = 0usize;
+        for chunk in rows.chunks(64) {
+            let texts: Vec<String> = chunk.iter().map(|r| r.4.clone()).collect();
+            let vecs = self.embedder.encode_passages(&texts)?;
+            let tx = self.store.conn.unchecked_transaction()?;
+            for ((rowid, id, scope, kind, _), vec) in chunk.iter().zip(vecs.iter()) {
+                if vec.len() == dim {
+                    let bytes = f32_to_f16_bytes(vec);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO vectors(claim_id, model_fp, dim, vec_f16)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, &model_fp, dim as i64, bytes],
+                    )?;
+                    self.pool
+                        .upsert(*rowid, id.clone(), scope.clone(), *kind, vec);
+                    indexed += 1;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if rebuild_all {
+            self.pool = VectorPool::load_from_store(&self.store, &model_fp, dim)?;
+        }
+
+        Ok(serde_json::json!({
+            "indexed": indexed,
+            "rebuild_all": rebuild_all,
+            "vecs_loaded": self.pool.len(),
+            "model": model_fp,
+        }))
+    }
+
     /// 1) `mem_boot`: True O(1) ETag short-circuit (0 SQL scans when unchanged).
     pub fn boot(&self, req: BootReq) -> Result<BootResp> {
         if let Some(ref client_etag) = req.etag {
@@ -974,6 +1081,8 @@ impl MemoryEngine {
                     "wal_truncated": rep.wal_truncated
                 })
             }
+            OpsAction::Reindex => self.reindex_vectors(false)?,
+            OpsAction::ReindexAll => self.reindex_vectors(true)?,
         };
         Ok(OpsResp { act: req.act, data })
     }

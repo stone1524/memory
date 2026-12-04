@@ -229,7 +229,7 @@ pub type Result<T> = std::result::Result<T, MemoryError>;
 /// 1) `mem_boot`: L0 core working memory + scope topology + pending queue count.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct BootReq {
-    /// Pass last received etag (`e`) to get a 19-byte unchanged response with 0 SQL scans.
+    /// Pass last received etag (`e`) to get a 32-byte unchanged response with 0 SQL scans.
     #[serde(default)]
     pub etag: Option<String>,
     /// Optional active scope (e.g. `proj:memory`) to highlight scope counts.
@@ -331,7 +331,7 @@ pub struct RecallResp {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CommitOp {
-    /// Add an atomic claim (auto-dedups at cos>=0.94; warns on near-duplicates 0.86..0.94).
+    /// Add an atomic claim (auto-dedups at cos>=0.985; warns on near-duplicates 0.86..0.985).
     Add {
         k: ClaimKind,
         s: String,
@@ -423,12 +423,12 @@ pub struct CommitResp {
     /// Updated state ETag.
     pub e: String,
     pub res: Vec<CommitItemResult>,
-    /// Real-time cosine near-duplicate warnings (`0.86 <= cos < 0.94`).
+    /// Real-time cosine near-duplicate warnings (`0.86 <= cos < 0.985`).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub warn: Vec<NearDupWarning>,
 }
 
-/// 4) `mem_ops`: diagnostics, maintenance, queue inspection, audit verification, batches.
+/// 4) `mem_ops`: diagnostics, maintenance, queue inspection, audit verification, batches, reindex.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpsAction {
@@ -437,6 +437,8 @@ pub enum OpsAction {
     Batches,
     VerifyAudit,
     Nightly,
+    Reindex,
+    ReindexAll,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

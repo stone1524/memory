@@ -3,11 +3,12 @@
 //! and automatic client configuration/skill refresh.
 
 use crate::core::{MemoryError, Result, VERSION, sha256_hex};
-use crate::northbound::connector::connect_clients;
+use crate::ipc::try_drain;
+use crate::northbound::connector::refresh_saved_clients;
 use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const RELEASE_REPO: &str = "stone1524/memory";
 
@@ -149,28 +150,41 @@ pub async fn run_self_upgrade(
         .map_err(|e| MemoryError::Internal(e.to_string()))?;
 
     let actual_sha = sha256_hex(&bytes);
-    if let Some(sa) = sha_asset {
-        if let Some(sha_url) = sa["browser_download_url"].as_str() {
-            let sums = client
-                .get(sha_url)
-                .send()
-                .await
-                .map_err(|e| MemoryError::Internal(e.to_string()))?
-                .text()
-                .await
-                .map_err(|e| MemoryError::Internal(e.to_string()))?;
-            let expected = sums
-                .lines()
-                .find(|l| l.contains(&expected_bin))
-                .and_then(|l| l.split_whitespace().next());
-            if let Some(exp) = expected {
-                if !exp.eq_ignore_ascii_case(&actual_sha) {
-                    return Err(MemoryError::Crypto(format!(
-                        "SHA-256 mismatch for {expected_bin}: expected {exp}, got {actual_sha}"
-                    )));
-                }
-            }
-        }
+    // Fail-closed SHA-256 verification: SHA256SUMS.txt MUST be present and match `expected_bin`.
+    let sa = sha_asset.ok_or_else(|| {
+        MemoryError::Crypto(
+            "release is missing required SHA256SUMS.txt; refusing unverified binary".into(),
+        )
+    })?;
+    let sha_url = sa["browser_download_url"]
+        .as_str()
+        .ok_or_else(|| MemoryError::Crypto("SHA256SUMS.txt missing browser_download_url".into()))?;
+    let sums = client
+        .get(sha_url)
+        .send()
+        .await
+        .map_err(|e| MemoryError::Internal(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| MemoryError::Internal(e.to_string()))?;
+    let expected = sums
+        .lines()
+        .find(|l| {
+            l.split_whitespace()
+                .last()
+                .map(|name| name.trim_start_matches('*') == expected_bin)
+                .unwrap_or(false)
+        })
+        .and_then(|l| l.split_whitespace().next())
+        .ok_or_else(|| {
+            MemoryError::Crypto(format!(
+                "SHA256SUMS.txt does not contain an entry for {expected_bin}"
+            ))
+        })?;
+    if !expected.eq_ignore_ascii_case(&actual_sha) {
+        return Err(MemoryError::Crypto(format!(
+            "SHA-256 mismatch for {expected_bin}: expected {expected}, got {actual_sha}"
+        )));
     }
 
     if let Some(pubkey) = option_env!("MEMORY_RELEASE_PUBKEY") {
@@ -193,31 +207,46 @@ pub async fn run_self_upgrade(
         verify_ed25519_signature(&bytes, &sig_b64, pubkey)?;
     }
 
-    // Atomic Windows-safe binary replacement (rename running exe -> `.old.exe`)
+    // Atomic binary replacement (safe suffix append — never clobbers dots in filenames)
     let current_exe = std::env::current_exe()?;
-    let staging = current_exe.with_extension("new.tmp");
+    let staging = append_suffix(&current_exe, ".new.tmp");
     std::fs::write(&staging, &bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
+        // POSIX rename atomically swaps inode with zero missing-binary window
+        std::fs::rename(&staging, &current_exe)?;
     }
-    let backup_old = current_exe.with_extension("old.exe");
-    let _ = std::fs::remove_file(&backup_old);
-    std::fs::rename(&current_exe, &backup_old)?;
-    if let Err(e) = std::fs::rename(&staging, &current_exe) {
-        let _ = std::fs::rename(&backup_old, &current_exe);
-        return Err(MemoryError::Io(e));
+    #[cfg(windows)]
+    {
+        let backup_old = append_suffix(&current_exe, ".old");
+        let _ = std::fs::remove_file(&backup_old);
+        std::fs::rename(&current_exe, &backup_old)?;
+        if let Err(e) = std::fs::rename(&staging, &current_exe) {
+            let _ = std::fs::rename(&backup_old, &current_exe);
+            return Err(MemoryError::Io(e));
+        }
     }
 
-    // Refresh already-installed AI client registrations & SKILL.md
-    let refreshed = connect_clients(&[], &current_exe, data_dir, http_port, true, false)?;
+    // Drain any running old warm daemon so IPC & HTTP immediately hand off to the new binary
+    let daemon_drained = try_drain(data_dir).await;
+
+    // Refresh installed AI clients strictly preserving each target's saved ConnectMode
+    let refreshed = refresh_saved_clients(&current_exe, data_dir, http_port)?;
 
     Ok(json!({
         "upgraded_from": VERSION,
         "upgraded_to": info["latest"],
         "sha256": actual_sha,
         "binary": current_exe.display().to_string(),
+        "daemon_drained": daemon_drained,
         "clients_refreshed": refreshed.len()
     }))
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
 }

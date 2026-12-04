@@ -18,6 +18,13 @@ pub trait Embedder: Send + Sync {
     fn is_semantic(&self) -> bool;
     fn encode_query(&self, text: &str) -> Result<Vec<f32>>;
     fn encode_passage(&self, text: &str) -> Result<Vec<f32>>;
+    fn encode_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(texts.len());
+        for t in texts {
+            out.push(self.encode_passage(t)?);
+        }
+        Ok(out)
+    }
     fn prewarm(&self) -> Result<()> {
         Ok(())
     }
@@ -205,6 +212,27 @@ impl Embedder for LocalOnnxEmbedder {
         } else {
             self.encode_raw(text)
         }
+    }
+    fn encode_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inputs: Vec<String> = if self.use_e5_prefix {
+            texts.iter().map(|t| format!("passage: {t}")).collect()
+        } else {
+            texts.to_vec()
+        };
+        let mutex = self.get_or_init()?;
+        let guard = mutex
+            .lock()
+            .map_err(|_| MemoryError::Internal("embedder mutex poisoned".into()))?;
+        let mut vecs = guard
+            .embed(inputs, None)
+            .map_err(|e| MemoryError::Internal(format!("onnx batch encode failed: {e}")))?;
+        for v in &mut vecs {
+            l2_normalize(v);
+        }
+        Ok(vecs)
     }
     fn prewarm(&self) -> Result<()> {
         let _ = self.get_or_init()?;

@@ -4,7 +4,7 @@
 
 **Human notes are written in prose and folders. AI memory shouldn't be.**
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_Deep_Primitives-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -78,27 +78,21 @@ flowchart LR
 
 ### 1. Install
 
-**Option A — Prebuilt Native Binary (Recommended, includes local ONNX semantic search)**
-
-Download the binary for your OS from [GitHub Releases](https://github.com/stone1524/memory/releases/latest) and verify against `SHA256SUMS.txt`:
+**Option A — 1-Line Installer (Recommended, Fail-Closed SHA-256 verified + auto-PATH + local ONNX)**
 
 ```powershell
 # Windows (PowerShell)
-Invoke-WebRequest -Uri "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-pc-windows-msvc.exe" -OutFile "memory.exe"
+irm https://raw.githubusercontent.com/stone1524/memory/main/install.ps1 | iex
 ```
 
 ```bash
-# Linux (x86_64)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-unknown-linux-gnu" -o memory && chmod +x memory
-
-# macOS (Apple Silicon)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-aarch64-apple-darwin" -o memory && chmod +x memory
-
-# macOS (Intel)
-curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-apple-darwin" -o memory && chmod +x memory
+# macOS (Apple Silicon / Intel) & Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/stone1524/memory/main/install.sh | sh
 ```
 
-**Option B — Build from Source (Rust 1.85+)**
+**Option B — Manual Binary or Build from Source (Rust 1.85+)**
+
+Download prebuilt binaries from [GitHub Releases](https://github.com/stone1524/memory/releases/latest) (`SHA256SUMS.txt` included), or build locally:
 
 ```bash
 git clone https://github.com/stone1524/memory.git
@@ -106,17 +100,20 @@ cd memory
 cargo build --release
 ```
 
-### 2. Connect All Your AI Clients in 1 Command
+### 2. Connect All Your AI Clients in 1 Command (MCP + CLI First-Class)
 
 ```bash
-# Auto-registers MCP stdio + compact SKILL.md + HTTP/OpenAPI connection info
+# Default MCP mode (4 deep primitives, lowest latency, zero shell-escaping issues)
 memory connect --target all
 
-# Or pick specific clients
-memory connect --target claude --target cursor --target codex --target antigravity --target zcode --target windsurf
+# Zero-schema CLI mode (0 MCP schema tokens! Auto-cleans stale MCP entries & installs native SKILL/AGENTS/rules)
+memory connect --target all --mode cli
+
+# Hybrid mode (MCP for hot path + CLI for piped/batch ops)
+memory connect --target claude --target cursor --target codex --target antigravity --target zcode --mode hybrid
 ```
 
-Restart your AI client(s) once — that's it.
+Restart your AI client(s) once — your chosen mode is persisted in `connect-state.json` so `memory upgrade` never overwrites it.
 
 ---
 
@@ -135,33 +132,36 @@ Once connected, you don't need to memorize CLI flags — just talk to your AI ag
 - **Cross-lingual hybrid search**:
   - Ask in English to recall Chinese notes (or vice versa) powered by local `multilingual-e5-small` ONNX + FTS5 RRF.
 
-### 2. CLI Cheatsheet
+### 2. First-Class CLI Cheatsheet
 
-Set `MEMORY_DATA_DIR` (optional; defaults to OS local app data directory) to point all commands at your memory store:
+All commands emit compact 1-line JSON by default; pass `--format tsv` for ultra-compact shell pipes or `--format pretty` for human inspection. All write commands support `--stdin` (UTF-8 + Windows GBK auto-decode) and `--file <path>`:
 
 ```bash
-# L0 boot snapshot (pass --etag <e> on subsequent turns for 0-SQL skip)
-memory boot
+# Boot & L0 working memory slots
 memory boot --etag <etag>
+memory l0 get
+memory l0 set persona --stdin
 
-# Hybrid FTS5 + local ONNX semantic recall packed to a token budget
-memory recall "SQLite cold archive architecture" --budget 600
-memory recall "auth token flow" --scope proj:backend --hist   # include superseded/archived history
+# Hybrid FTS5 + local ONNX semantic recall & direct ID lookup
+memory recall "SQLite cold archive architecture" --budget 600 --format tsv
+memory recall "auth token flow" --scope proj:backend --kind rule,decision --hist
+memory get c_9x4k2m1a c_3b7d8e2f
 
-# Commit a typed atomic claim (kind: rule | decision | pitfall | workflow | fact)
+# Atomic commit (inline, --stdin, --file, or batch --json)
 memory commit "Use single-file SQLite WAL + yearly cold shards for AI memory." \
-  --kind decision --scope proj:memory --tags rust,sqlite
+  --kind decision --scope proj:memory --tags rust,sqlite --sup c_old12345
+echo "Multiline or non-ASCII rule" | memory commit --stdin --kind rule --scope global
 
-# Supersede an existing claim ID
-memory commit "Use port 8080 for local API." --kind rule --scope proj:api --sup c_old12345
+# Version-locked update, reversible soft-invalidation, and zero-loss restore
+memory set c_9x4k2m1a --ver a1b2c3d4 "Updated rule text"     # or --force (audited)
+memory inval c_9x4k2m1a:a1b2c3d4 --reason "superseded"       # or --force for batch
+memory restore c_9x4k2m1a                                    # or --batch <batch_id>
+memory episode --file ./session-notes.txt                    # queue raw context for L2 distill
 
-# Batch atomic commit via raw JSON (add / set / inval / restore / l0_set / episode)
-memory commit --json '{"ops":[{"op":"l0_set","slot":"persona","c":"Concise Rust engineer; prefer zero-dependency designs."}]}'
-
-# Engine diagnostics, tamper-evident SHA-256 audit check, and nightly maintenance
-memory ops status
-memory ops verify-audit
-memory ops nightly
+# Diagnostics, in-place vector backfill, and cross-platform daemon control
+memory doctor
+memory ops status | memory ops verify-audit | memory ops reindex | memory ops nightly
+memory daemon status | memory daemon start | memory daemon stop | memory daemon restart
 ```
 
 ### 3. Universal HTTP, MCP Streamable HTTP & OpenAPI 3.1
