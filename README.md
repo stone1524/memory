@@ -12,7 +12,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-*Zero-Prose Rust Memory Kernel · Single-File SQLite Bi-Temporal Graph · `<3ms` Warm IPC Daemon · Local INT8 Multilingual ONNX + FTS5 · Universal MCP / HTTP / OpenAPI / CLI · E2E Encrypted Snapshots*
+*Zero-Prose Rust Memory Kernel · Single-File SQLite Bi-Temporal Graph · `<0.4ms` AVX2+F16C SIMD Hybrid RAG · Warm IPC Daemon · 4 Compact MCP / HTTP / OpenAPI / CLI Primitives · Embedded `/ui` Console · Serverless E2EE Sync*
 
 </div>
 
@@ -42,22 +42,23 @@
 flowchart LR
     subgraph Northbound["Universal Northbound Interfaces"]
         STDIO["MCP stdio Thin Shim (<3ms)<br/>Claude Code · Codex · Cursor · Antigravity · ZCode"]
-        HTTP["MCP Streamable HTTP (/mcp)<br/>Claude Web · Dify · LangGraph"]
+        HTTP["MCP Streamable HTTP (/mcp) & Embedded /ui<br/>Claude Web · Dify · LangGraph · Local Browser"]
         REST["REST + OpenAPI 3.1 (/v1/*)<br/>ChatGPT Actions · OpenWebUI · SDKs"]
-        CLI["Structured CLI (memory)"]
+        CLI["Structured CLI + Native Fail-Open Hooks (memory)"]
     end
 
-    subgraph Daemon["Single Warm Rust Daemon (30m Idle Auto-Sleep)"]
+    subgraph Daemon["Single Warm Rust Daemon (config.toml + Idle Auto-Sleep)"]
         IPC["Cross-Platform IPC<br/>Win Named Pipe / Unix Socket + Loopback HTTP"]
-        ENG["4 Deep Primitives<br/>boot · recall(budget) · commit(dedup) · ops"]
-        VEC["Hybrid Engine<br/>INT8 Multilingual ONNX + f16 SIMD + FTS5 + ACT-R"]
+        ENG["4 Deep Primitives<br/>boot · recall(budget/explain) · commit(dedup) · ops"]
+        VEC["Hybrid Engine<br/>INT8 ONNX + AVX2/F16C SIMD f16 + Weighted FTS5 + ACT-R"]
         DB[("brain.db (SQLite WAL)<br/>L0 Core · L1 Bi-Temporal Claims · Edges · Audit Chain")]
-        COLD[("cold/archive-YYYY.db<br/>Auto-Evicted >30d History")]
+        COLD[("cold/archive-YYYY.db<br/>Auto-Evicted >30d · Federated --hist Search")]
     end
 
-    subgraph Southbound["Off-Hot-Path Services"]
-        LLM["Async LLM Distiller<br/>OpenAI · DeepSeek · Ollama · Anthropic · Gemini"]
-        BKP["Encrypted Snapshots<br/>zstd + ChaCha20-Poly1305 + GFS Rotation"]
+    subgraph Southbound["Off-Hot-Path Intelligence & Sync"]
+        LLM["Async LLM Distill / Compact / Adjudicate<br/>OpenAI · DeepSeek · Ollama · Anthropic · Gemini"]
+        SYNC["E2EE Backups (.sbk) & Multi-Device Delta Sync (.sbo)<br/>zstd + Argon2id + ChaCha20-Poly1305"]
+        RULES["Controlled Rule Projection (sync-rules)<br/>AGENTS.md · CLAUDE.md · .cursor/rules/"]
     end
 
     STDIO --> IPC
@@ -67,9 +68,10 @@ flowchart LR
     IPC --> ENG
     ENG --> VEC
     VEC --> DB
-    DB -.->|>30d invalidated| COLD
-    LLM -.->|memory distill| ENG
-    BKP -.->|memory backup| DB
+    DB <-.->|>30d cold / --hist| COLD
+    LLM -.->|auto-distill / compact| ENG
+    SYNC -.->|backup / sync push-pull| DB
+    ENG -.->|sync-rules| RULES
 ```
 
 ---
@@ -86,13 +88,13 @@ irm https://raw.githubusercontent.com/stone1524/memory/main/install.ps1 | iex
 ```
 
 ```bash
-# macOS (Apple Silicon / Intel) & Linux (x86_64)
+# macOS (Apple Silicon / Intel) & Linux (x86_64 / ARM64)
 curl -fsSL https://raw.githubusercontent.com/stone1524/memory/main/install.sh | sh
 ```
 
-**Option B — Manual Binary or Build from Source (Rust 1.85+)**
+**Option B — Prebuilt Binaries, Homebrew Formula, or Build from Source (Rust 1.85+)**
 
-Download prebuilt binaries from [GitHub Releases](https://github.com/stone1524/memory/releases/latest) (`SHA256SUMS.txt` included), or build locally:
+Download prebuilt binaries across **5 platforms** (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) plus `SHA256SUMS.txt` and Homebrew `memory.rb` from [GitHub Releases](https://github.com/stone1524/memory/releases/latest), or build locally:
 
 ```bash
 git clone https://github.com/stone1524/memory.git
@@ -118,11 +120,14 @@ memory doctor --format pretty
 memory ops conflicts
 ```
 
-### ✨ New in `v0.3.0` — Active Memory Intelligence
-- **Zero-Subprocess Git Auto-Scope & Dual-Tier Fusion**: Resolves `.git` (including linked worktrees) & `.memory-scope` in `<0.1ms` with zero `git` subprocesses. Omitted-scope recalls soft-boost current `proj:<repo>` (`1.35x`) + `global` (`1.10x`) without blinding cross-project memory; explicit `--scope proj:<repo>` fuses `proj:<repo>` + `global` (`--strict-scope` or `=proj:<repo>` for strict isolation); `path:<glob>` tags boost active file matches (`1.30x`).
-- **Two-Stage Conflict-Aware Closed-Loop Distill + Daemon Scheduler**: `episodes` record `scope_hint` & `source_ref` (Schema v2); gray-zone candidates (`0.80 <= cos < 0.985`) are batch-adjudicated (`NOOP` / `SUPERSEDE` / `CONTRADICT` / `COEXIST`) with a **Human Rule Protection Guardrail** (never silently overwrites human-authored `rule`s). The warm daemon runs off-lock idle auto-distillation (`>=45s`) & 24h auto-nightly GC automatically.
-- **Native Fail-Open Lifecycle Hooks (`memory hook <client> <event>`)**: Zero-dependency Rust subcommand (`<=1.5s` hard timeout, privacy redline & secret redaction, 32 KB incremental transcript cursors) for Antigravity, Claude Code, and Cursor.
-- **Concurrency & Self-Upgrade Hardening**: Lock-free `boot_etag` (`<0.2ms`), off-lock batched ONNX embedding, zero-alloc Top-K + 128-entry Query LRU, transactional deferred `hit_count` flush, and rate-limit-free GitHub Release redirect fallback in `memory upgrade`.
+### ✨ Highlights in `v0.4.0` — Complete Edition
+- **Hardware `AVX2 + F16C + FMA` SIMD Vector Pool & Weighted Hybrid RAG**: Runtime-dispatched x86_64 SIMD dot product + two-tier FTS5 (`jieba`/code-identifier primary channel + discounted CJK bigram fallback) + calibrated cosine fusion + `memory recall --explain` per-hit score breakdown + `memory eval` golden regression gate (`Recall@5 = 1.0`, `p50 = 0.26ms`, `p95 = 0.36ms`).
+- **Federated Cold-Tier Search (`--hist`)**: Read-only federation across `cold/archive-*.db` when `hist = true` (both free-text and direct ID lookups return `cold: true`), with **0ms** overhead on the hot path.
+- **Zero-Dependency Embedded Local Web Console (`memory ui` / `GET /ui`)**: Self-contained dark-mode UI (~15 KB, 0 CDN, Bearer-authenticated on `127.0.0.1`) with `--explain` search, 1-click conflict adjudication (with Human Rule Protection), SVG Claim Graph, L0 slot editor, and L2 episode queue inspector.
+- **Legacy Compaction, Conflict Adjudication & Rule Projection**: `memory compact` compresses verbose Markdown claims into `<40`-token atomic claims via `supersedes` (zero delete); `memory adjudicate` batch-resolves conflict pairs while exempting sibling `[doc :: sec]` report sections; `memory sync-rules` idempotently projects top `global` + repo rules into `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/memory-rules.mdc`.
+- **Serverless E2EE Multi-Device Delta Sync (`memory sync`)**: Append-only `ChaCha20-Poly1305 + zstd` encrypted `.sbo` frames per device (`<sync_dir>/devices/<device_id>/<seq>.sbo`) that sync safely over OneDrive, iCloud, Syncthing, or private Git with zero SQLite WAL corruption.
+- **Hooks v2 & Persistent `config.toml`**: Antigravity `transcript.jsonl` surgical extractor strips `GENERIC` tool dumps & XML metadata wrappers; fused single-IPC `__boot_context` halves warm hook latency (`~36ms` end-to-end); `<data_dir>/config.toml` (`0600`) bridges GUI IDE env isolation so background auto-distill always runs reliably.
+- **5-Platform Signed Release Pipeline**: Native binaries for Windows x64, Linux x64/ARM64, and macOS ARM64/x64, plus `SHA256SUMS.txt`, optional Ed25519 `.sig` verification, and auto-generated Homebrew `memory.rb`.
 
 Restart your AI client(s) once — your chosen mode and hooks state are persisted in `connect-state.json` so `memory upgrade` never overwrites them.
 
@@ -153,10 +158,11 @@ memory boot --etag <etag>
 memory l0 get
 memory l0 set persona --stdin
 
-# Hybrid FTS5 + local ONNX semantic recall & direct ID lookup
+# Hybrid FTS5 + local ONNX semantic recall, score explanation & cold-archive federation
 memory recall "SQLite cold archive architecture" --budget 600 --format tsv
-memory recall "auth token flow" --scope proj:backend --kind rule,decision --hist
-memory get c_9x4k2m1a c_3b7d8e2f
+memory recall "auth token flow" --scope proj:backend --kind rule,decision --explain
+memory recall "legacy migration decision" --hist               # transparently searches cold/archive-*.db
+memory get c_9x4k2m1a c_3b7d8e2f --hist
 
 # Atomic commit (inline, --stdin, --file, or batch --json)
 memory commit "Use single-file SQLite WAL + yearly cold shards for AI memory." \
@@ -166,23 +172,37 @@ echo "Multiline or non-ASCII rule" | memory commit --stdin --kind rule --scope g
 # Version-locked update, reversible soft-invalidation, and zero-loss restore
 memory set c_9x4k2m1a --ver a1b2c3d4 "Updated rule text"     # or --force (audited)
 memory inval c_9x4k2m1a:a1b2c3d4 --reason "superseded"       # or --force for batch
-memory restore c_9x4k2m1a                                    # or --batch <batch_id>
+memory restore c_9x4k2m1a                                    # restores from hot OR cold archive
 memory episode --file ./session-notes.txt                    # queue raw context for L2 distill
 
-# Diagnostics, in-place vector backfill, and cross-platform daemon control
-memory doctor
-memory ops status | memory ops verify-audit | memory ops reindex | memory ops nightly
+# Persistent config (bridges GUI IDE env isolation for daemon auto-distill)
+memory config init --from-env
+memory config set llm.model deepseek-v4.1-flash
+memory config show                                           # masks api_key
+
+# Legacy prose compaction, conflict adjudication, rule projection & local Web UI
+memory compact --min-tokens 150 --dry-run                    # preview bloated claims
+memory compact --min-tokens 150                              # compress into <40-token atomic claims
+memory adjudicate --dry-run && memory adjudicate             # batch-resolve conflicts (protects human Rules)
+memory sync-rules --target all                               # project rules -> AGENTS.md / CLAUDE.md / Cursor
+memory ui                                                    # launch embedded local console (http://127.0.0.1:47321/ui)
+
+# Golden retrieval eval gate, diagnostics & daemon control
+memory eval --builtin --min-recall5 0.95
+memory doctor --format pretty
+memory ops status | memory ops conflicts | memory ops verify-audit | memory ops reindex | memory ops nightly
 memory daemon status | memory daemon start | memory daemon stop | memory daemon restart
 ```
 
-### 3. Universal HTTP, MCP Streamable HTTP & OpenAPI 3.1
+### 3. Universal HTTP, Embedded Web Console (`/ui`), MCP Streamable HTTP & OpenAPI 3.1
 
-When running, the single warm daemon automatically serves a loopback HTTP API on `http://127.0.0.1:47321` (auto-sleeps after 30 minutes of idle time, wakes on demand):
+When running, the single warm daemon automatically serves a loopback HTTP server on `http://127.0.0.1:47321` (auto-sleeps on idle, wakes on demand):
 
+- **Embedded Web Console**: `GET http://127.0.0.1:47321/ui` (launch via `memory ui` for automatic `#token=...` session auth; inspect claims with `--explain`, resolve conflicts in 1 click, browse the SVG Claim Graph, edit L0 slots, and inspect the L2 episode queue)
 - **Health check**: `GET http://127.0.0.1:47321/health`
 - **OpenAPI 3.1 spec**: `GET http://127.0.0.1:47321/openapi.json` (import directly into OpenWebUI, Dify, or ChatGPT Actions)
 - **MCP Streamable HTTP**: `POST http://127.0.0.1:47321/mcp`
-- **REST endpoints**: `POST /v1/boot`, `/v1/recall`, `/v1/commit`, `/v1/ops`
+- **REST endpoints**: `POST /v1/boot`, `/v1/recall`, `/v1/commit`, `/v1/ops`, `/v1/resolve` · `GET /v1/graph`
 
 The auto-generated Bearer token and ready-to-use client metadata live in `<data-dir>/http-client-info.json`:
 
@@ -204,33 +224,43 @@ memory export --format md --out ./memory-export
 memory export --format jsonl --out ./memory-export.jsonl
 ```
 
-### 5. Encrypted Backups, Async Distillation & Self-Upgrade
+### 5. Encrypted Backups, Serverless Multi-Device Sync, Distillation & Self-Upgrade
 
 ```bash
 # E2E encrypted snapshot (zstd + Argon2id + ChaCha20-Poly1305) with GFS rotation (7d/4w/12m)
 memory backup --key "$MEMORY_BACKUP_KEY"
 memory restore-snapshot /path/to/snapshot.sbk --key "$MEMORY_BACKUP_KEY"
 
-# Off-hot-path async LLM distillation of queued L2 episodes (OpenAI / DeepSeek / Ollama / Anthropic / Gemini)
-MEMORY_LLM_PROVIDER=openai MEMORY_LLM_API_KEY="sk-..." MEMORY_LLM_MODEL="gpt-4o-mini" \
-  memory distill --limit 20
+# Serverless multi-device E2EE delta sync (safe over OneDrive / iCloud / Syncthing / private Git)
+memory config set sync.dir "/path/to/OneDrive/AI-Memory-Sync"
+memory sync push --key "$MEMORY_SYNC_KEY"
+memory sync pull --key "$MEMORY_SYNC_KEY"
+memory sync status
 
-# Check or apply signed GitHub Release self-upgrade (Windows-safe running-exe handoff)
+# Off-hot-path async LLM distillation & legacy compaction (reads env vars or <data_dir>/config.toml)
+memory distill --limit 20
+memory compact --min-tokens 150
+memory adjudicate --limit 20
+
+# Check or apply signed GitHub Release self-upgrade (Fail-Closed SHA-256 + optional Ed25519)
 memory upgrade --check
 memory upgrade
 ```
 
-### 6. Environment Variables & Local ONNX Models
+### 6. Configuration (`config.toml`), Environment Variables & Local ONNX Models
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `MEMORY_DATA_DIR` | OS local data dir | Directory for `brain.db`, `cold/`, `models/`, `snapshots/` |
-| `MEMORY_MODEL` | `multilingual-e5-small` | Local ONNX embedding model (auto-downloaded once on first use) |
-| `MEMORY_NO_SEMANTIC` | `false` | Set `true` (or pass `--no-semantic`) for pure FTS5 BM25 zero-model mode |
-| `MEMORY_HTTP_PORT` | `47321` | Loopback HTTP / Streamable MCP port |
-| `MEMORY_AGENT` | `cli` | Agent identifier recorded in the SHA-256 audit chain |
-| `MEMORY_BACKUP_KEY` | — | Passphrase for `backup` / `restore-snapshot` |
-| `MEMORY_LLM_PROVIDER` / `MEMORY_LLM_BASE_URL` / `MEMORY_LLM_API_KEY` / `MEMORY_LLM_MODEL` | `openai` | Optional off-hot-path `memory distill` adapter |
+Settings can be persisted in `<data_dir>/config.toml` (`memory config init --from-env` / `memory config set <key> <val>`). Environment variables always take precedence over file values:
+
+| Variable | Config Key | Default | Purpose |
+|---|---|---|---|
+| `MEMORY_DATA_DIR` | — | OS local data dir | Directory for `brain.db`, `cold/`, `models/`, `snapshots/`, `config.toml` |
+| `MEMORY_MODEL` | — | `multilingual-e5-small` | Local ONNX embedding model (auto-downloaded once on first use) |
+| `MEMORY_NO_SEMANTIC` | — | `false` | Set `true` (or `--no-semantic`) for pure FTS5 BM25 zero-model mode |
+| `MEMORY_HTTP_PORT` | — | `47321` | Loopback HTTP / `/ui` / Streamable MCP port |
+| `MEMORY_AUTO_DISTILL` | `daemon.auto_distill` | `true` | Enable off-lock idle auto-distillation (`>=45s`) in warm daemon |
+| `MEMORY_BACKUP_KEY` | — | — | Passphrase for `backup` / `restore-snapshot` |
+| `MEMORY_SYNC_KEY` | `sync.dir` | — | Passphrase & folder for serverless E2EE `.sbo` multi-device sync |
+| `MEMORY_LLM_PROVIDER` / `BASE_URL` / `API_KEY` / `MODEL` | `llm.*` | `openai` | Off-hot-path `distill`, `compact`, `adjudicate` & daemon auto-distill |
 
 **Supported local ONNX models (`--model` / `MEMORY_MODEL`)**:
 `multilingual-e5-small` *(default, 384d)* · `multilingual-e5-base` *(768d)* · `multilingual-e5-large` *(1024d)* · `bge-small-zh-v1.5` *(512d)* · `bge-large-zh-v1.5` *(1024d)* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *(384d)* · `jina-embeddings-v2-base-code` *(768d)*.

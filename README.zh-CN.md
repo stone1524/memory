@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文**
 
-*Rust 单二进制纯 AI 极效记忆内核 · 单文件 SQLite 双时态图谱 · `<3ms` 热守护进程 · 本地 INT8 多语种混合检索 · 全生态 MCP / HTTP / OpenAPI / CLI · 端到端加密快照*
+*Rust 单二进制纯 AI 极效记忆内核 · 单文件 SQLite 双时态图谱 · `<0.4ms` AVX2+F16C SIMD 混合检索 · 热守护进程 · 4 原语 MCP/HTTP/OpenAPI/CLI · 零依赖内嵌 `/ui` · 无服务端多端 E2EE 同步*
 
 </div>
 
@@ -42,22 +42,23 @@
 flowchart LR
     subgraph Northbound["北向全 AI 接入层"]
         STDIO["MCP stdio 薄壳 (<3ms)<br/>Claude Code · Codex · Cursor · Antigravity · ZCode"]
-        HTTP["MCP Streamable HTTP (/mcp)<br/>Claude Web · Dify · LangGraph"]
+        HTTP["MCP Streamable HTTP (/mcp) & 内嵌 /ui<br/>Claude Web · Dify · LangGraph · 本机浏览器"]
         REST["REST + OpenAPI 3.1 (/v1/*)<br/>ChatGPT Actions · OpenWebUI · 自研 SDK"]
-        CLI["结构化极速 CLI (memory)"]
+        CLI["结构化极速 CLI + 原生 Fail-Open Hooks (memory)"]
     end
 
-    subgraph Daemon["跨平台单实例热守护进程 (空闲 30 分钟自动休眠)"]
+    subgraph Daemon["跨平台单实例热守护进程 (config.toml + 空闲休眠)"]
         IPC["本地 IPC 管道<br/>Windows Named Pipe / Unix Socket + Loopback HTTP"]
-        ENG["4 深模块引擎<br/>boot · recall(预算装箱) · commit(实时去重) · ops"]
-        VEC["混合检索引擎<br/>INT8 多语种 ONNX + f16 SIMD + FTS5 + ACT-R 衰减"]
+        ENG["4 深模块引擎<br/>boot · recall(预算/explain) · commit(实时去重) · ops"]
+        VEC["混合检索引擎<br/>INT8 ONNX + AVX2/F16C SIMD f16 + 加权 FTS5 + ACT-R"]
         DB[("brain.db (SQLite WAL)<br/>L0 核心槽 · L1 双时态命题 · 关系边 · SHA-256 审计链")]
-        COLD[("cold/archive-YYYY.db<br/>超 30 天失效历史自动冷沉")]
+        COLD[("cold/archive-YYYY.db<br/>超 30 天自动冷沉 · --hist 透明穿透")]
     end
 
-    subgraph Southbound["后台异步运维层"]
-        LLM["可插拔异步记忆蒸馏器<br/>OpenAI · DeepSeek · Ollama · Anthropic · Gemini"]
-        BKP["端到端加密备份<br/>zstd + ChaCha20-Poly1305 + GFS 轮转"]
+    subgraph Southbound["后台智能运维与同步层"]
+        LLM["异步蒸馏 / 瘦身 / 冲突裁决<br/>OpenAI · DeepSeek · Ollama · Anthropic · Gemini"]
+        SYNC["加密快照 (.sbk) & 多端增量同步 (.sbo)<br/>zstd + Argon2id + ChaCha20-Poly1305"]
+        RULES["受控规则单向投射 (sync-rules)<br/>AGENTS.md · CLAUDE.md · .cursor/rules/"]
     end
 
     STDIO --> IPC
@@ -67,9 +68,10 @@ flowchart LR
     IPC --> ENG
     ENG --> VEC
     VEC --> DB
-    DB -.->|满 30 天自动冷沉| COLD
-    LLM -.->|memory distill| ENG
-    BKP -.->|memory backup| DB
+    DB <-.->|满 30 天冷沉 / --hist| COLD
+    LLM -.->|auto-distill / compact| ENG
+    SYNC -.->|backup / sync 推拉| DB
+    ENG -.->|sync-rules| RULES
 ```
 
 ---
@@ -86,13 +88,13 @@ irm https://raw.githubusercontent.com/stone1524/memory/main/install.ps1 | iex
 ```
 
 ```bash
-# macOS (Apple Silicon / Intel) & Linux (x86_64)
+# macOS (Apple Silicon / Intel) & Linux (x86_64 / ARM64)
 curl -fsSL https://raw.githubusercontent.com/stone1524/memory/main/install.sh | sh
 ```
 
-**方式 B：手动下载或源码编译（Rust 1.85+）**
+**方式 B：预编译二进制、Homebrew Formula 或源码编译（Rust 1.85+）**
 
-可直接在 [GitHub Releases](https://github.com/stone1524/memory/releases/latest) 下载各平台单文件二进制（附 `SHA256SUMS.txt`），或本地编译：
+可直接在 [GitHub Releases](https://github.com/stone1524/memory/releases/latest) 下载 **5 平台** 单文件二进制（Windows x64、Linux x64/ARM64、macOS ARM64/x64，附 `SHA256SUMS.txt` 与 Homebrew `memory.rb`），或本地编译：
 
 ```bash
 git clone https://github.com/stone1524/memory.git
@@ -118,11 +120,14 @@ memory doctor --format pretty
 memory ops conflicts
 ```
 
-### ✨ `v0.3.0` 智能跃迁亮点
-- **零子进程 Git Auto-Scope 与双层融合检索**：`<0.1ms` 纯 Rust 解析 `.git`（兼容 Worktree）与 `.memory-scope`。未指定 `--scope` 召回时自动对当前项目域（`1.35x`）与 `global`（`1.10x`）做软亲和度置顶且不屏蔽跨项目记忆；显式 `--scope proj:<repo>` 自动融合 `proj:<repo>` + `global`（加 `--strict-scope` 或 `=proj:<repo>` 严格隔离）；支持 `path:<glob>` 标签按当前文件加权（`1.30x`）。
-- **两阶段冲突感知闭环蒸馏 + 守护进程后台自调度**：Schema 升级至 `v2` 记录 `scope_hint` 与 `source_ref` 防重入；灰区候选（`0.80 <= cos < 0.985`）经批量裁决输出 `NOOP / SUPERSEDE / CONTRADICT / COEXIST`，内置**人工 `rule` 保护护栏**（永不静默覆盖人工规则）；守护进程空闲自动执行锁外蒸馏（`>=45s`）与 24h 夜间维护。
-- **跨客户端原生 Fail-Open Hooks（`memory hook`）**：单二进制原生实现（`<=1.5s` 硬超时兜底、隐私红线拦截 + 凭据脱敏、32 KB 增量日志游标），支持 Antigravity、Claude Code 与 Cursor 开局自动注入（`<=280 tokens`）与会话结束静默沉淀。
-- **引擎并发与自升级加固**：无锁 `boot_etag`（`<0.2ms`）、锁外批量 ONNX 编码、零堆分配 Top-K + 128 槽 Query LRU、`hit_count` 事务延迟批刷，以及 `memory upgrade` 免配额重定向降级与 Token 支持。
+### ✨ `v0.4.0` 完全体核心亮点
+- **硬件 `AVX2 + F16C + FMA` SIMD 向量池 + 加权混合检索与评测门禁**：运行时自动启用硬件 SIMD 内积加速；FTS5 拆分为精确词/代码标识符主通道 + 降权中文 Bigram 兜底；支持 `memory recall --explain` 输出各维度打分拆解，以及 `memory eval` 黄金回归门禁（实测 `Recall@5 = 1.0`，`p50 = 0.26ms`，`p95 = 0.36ms`）。
+- **冷库透明联邦穿透 (`--hist`)**：传入 `hist = true` 时按需只读穿透 `cold/archive-*.db`（同时支持全文搜索与精确 ID 查回并标注 `cold: true`），日常热路径 **0 开销**。
+- **零依赖内嵌本地 Web 控制台 (`memory ui` / `GET /ui`)**：单文件内嵌暗色面板（约 15 KB、0 CDN、本机回环 Bearer 鉴权），支持 `--explain` 实时检索、冲突一键裁决（受人工规则护栏保护）、SVG 知识演化图谱、L0 槽位编辑与 L2 队列审计。
+- **存量瘦身、冲突批处理与规则投射**：`memory compact` 将冗长旧笔记批量压缩为 `<40` token 零散文原子 Claim（自动 `supersede` 旧条目，零物理删除）；`memory adjudicate` 批量裁决冲突对并豁免同源报告兄弟章节 `[doc :: sec]`；`memory sync-rules` 将高优规则幂等投射到 `AGENTS.md` / `CLAUDE.md` / `.cursor/rules/memory-rules.mdc`。
+- **无服务端多设备端到端加密增量同步 (`memory sync`)**：按设备追加写入 `ChaCha20-Poly1305 + zstd` 加密 `.sbo` 增量帧，安全直通 OneDrive / iCloud / Syncthing / 私有 Git，彻底避免多机 SQLite WAL 锁损坏。
+- **Hooks v2 降噪 + 持久化 `config.toml`**：Antigravity 日志解析精准剥离 `GENERIC` 工具回显与 XML 元数据包装；单次融合 IPC `__boot_context` 将热启动钩子延迟压至 **`~36ms`**；`<data_dir>/config.toml`（`0600` 权限）彻底解决 GUI 宿主冷启 Daemon 丢失环境变量的问题。
+- **5 平台构建 + Ed25519 签名闭环**：发布矩阵覆盖 Windows x64、Linux x64/ARM64、macOS ARM64/x64，自动产出 `SHA256SUMS.txt`、可选 Ed25519 `.sig` 签名与 Homebrew `memory.rb`。
 
 接入完成后**重启对应 AI 客户端**即可生效；所选模式与 Hooks 状态会持久化在 `connect-state.json`，后续执行 `memory upgrade` 不会覆盖你的配置。
 
@@ -153,10 +158,11 @@ memory boot --etag <etag>
 memory l0 get
 memory l0 set persona --stdin
 
-# 按 Token 预算装箱的跨语言混合召回 & 按 ID 直查
+# 按 Token 预算装箱的跨语言混合召回、打分拆解与冷库穿透
 memory recall "SQLite 冷热归档架构" --budget 600 --format tsv
-memory recall "privacy protection" --scope proj:secondbrain --kind rule,decision --hist
-memory get c_9x4k2m1a c_3b7d8e2f
+memory recall "privacy protection" --scope proj:secondbrain --kind rule,decision --explain
+memory recall "历史迁移决策" --hist                          # 自动只读穿透 cold/archive-*.db
+memory get c_9x4k2m1a c_3b7d8e2f --hist
 
 # 原子写入（行内文本 / --stdin / --file / 批量 --json）
 memory commit "实时记忆内核采用单文件 SQLite WAL + 按年冷分片归档。" \
@@ -166,23 +172,37 @@ echo "多行或中文规则" | memory commit --stdin --kind rule --scope global
 # 乐观锁修订、可逆软失效（零物理删除）与热/冷库一键恢复
 memory set c_9x4k2m1a --ver a1b2c3d4 "修订后的规则正文"      # 或显式 --force（审计留痕）
 memory inval c_9x4k2m1a:a1b2c3d4 --reason "已替代"           # 批量支持多组 id:ver 或 --force
-memory restore c_9x4k2m1a                                    # 或 --batch <batch_id>
+memory restore c_9x4k2m1a                                    # 支持热库与冷库一键恢复
 memory episode --file ./session-notes.txt                    # 投递原始片段进 L2 待蒸馏队列
 
-# 一键体检、原地增量补齐 ONNX 向量与跨平台守护进程管理
-memory doctor
-memory ops status && memory ops verify-audit && memory ops reindex && memory ops nightly
+# 持久化配置（打通 GUI 宿主冷启 Daemon 环境变量隔离）
+memory config init --from-env
+memory config set llm.model deepseek-v4.1-flash
+memory config show                                           # 自动脱敏 api_key
+
+# 存量长文瘦身、冲突批处理、规则投射与本地可视化控制台
+memory compact --min-tokens 150 --dry-run                    # 预览可压缩的旧版长文条目
+memory compact --min-tokens 150                              # 压缩为 <40 token 原子命题（零物理删除）
+memory adjudicate --dry-run && memory adjudicate             # 批量裁决冲突（自动保护人工 Rule）
+memory sync-rules --target all                               # 单向投射核心规则 -> AGENTS.md / CLAUDE.md / Cursor
+memory ui                                                    # 打开本地控制台（http://127.0.0.1:47321/ui）
+
+# 黄金评测门禁、一键体检与守护进程管理
+memory eval --builtin --min-recall5 0.95
+memory doctor --format pretty
+memory ops status && memory ops conflicts && memory ops verify-audit && memory ops reindex && memory ops nightly
 memory daemon status | memory daemon start | memory daemon stop | memory daemon restart
 ```
 
-### 3. 全生态 HTTP / MCP Streamable HTTP / OpenAPI 3.1 接入
+### 3. 全生态 HTTP / 内嵌控制台 (`/ui`) / MCP Streamable HTTP / OpenAPI 3.1
 
-本地热守护进程运行时会自动监听回环地址 `http://127.0.0.1:47321`（空闲 30 分钟自动休眠释放内存，下次调用毫秒级拉起）：
+本地热守护进程运行时会自动监听回环地址 `http://127.0.0.1:47321`（空闲自动休眠释放内存，下次调用毫秒级拉起）：
 
+- **内嵌本地可视化控制台**：`GET http://127.0.0.1:47321/ui`（直接运行 `memory ui` 自动带 `#token=...` 鉴权打开，支持 `--explain` 检索、一键裁决冲突、浏览 SVG 演化图谱、编辑 L0 槽位与查看 L2 队列）
 - **健康检查**：`GET http://127.0.0.1:47321/health`
 - **OpenAPI 3.1 规范**：`GET http://127.0.0.1:47321/openapi.json`（可直接导入 OpenWebUI、Dify、ChatGPT Actions）
 - **MCP Streamable HTTP**：`POST http://127.0.0.1:47321/mcp`
-- **REST 端点**：`POST /v1/boot`、`/v1/recall`、`/v1/commit`、`/v1/ops`
+- **REST 端点**：`POST /v1/boot`、`/v1/recall`、`/v1/commit`、`/v1/ops`、`/v1/resolve` · `GET /v1/graph`
 
 自动生成的鉴权 Bearer Token 与接入配置保存在 `<data-dir>/http-client-info.json`：
 
@@ -204,33 +224,43 @@ memory export --format md --out ./memory-export
 memory export --format jsonl --out ./memory-export.jsonl
 ```
 
-### 5. 端到端加密备份、离线异步蒸馏与一键热升级
+### 5. 端到端加密备份、无服务端多端同步、异步蒸馏与一键热升级
 
 ```bash
 # 生成 zstd + Argon2id + ChaCha20-Poly1305 端到端加密快照（自动执行 7日/4周/12月 GFS 轮转）
 memory backup --key "$MEMORY_BACKUP_KEY"
 memory restore-snapshot /path/to/snapshot.sbk --key "$MEMORY_BACKUP_KEY"
 
-# 后台异步蒸馏 L2 原始对话碎片（支持 OpenAI / DeepSeek / Ollama / Anthropic / Gemini）
-MEMORY_LLM_PROVIDER=openai MEMORY_LLM_API_KEY="sk-..." MEMORY_LLM_MODEL="gpt-4o-mini" \
-  memory distill --limit 20
+# 无服务端多设备 E2EE 增量同步（安全直通 OneDrive / iCloud / Syncthing / 私有 Git）
+memory config set sync.dir "E:\\OneDrive\\AI-Memory-Sync"
+memory sync push --key "$MEMORY_SYNC_KEY"
+memory sync pull --key "$MEMORY_SYNC_KEY"
+memory sync status
+
+# 后台异步蒸馏、旧文瘦身与冲突批处理（自动读取环境变量或 <data_dir>/config.toml）
+memory distill --limit 20
+memory compact --min-tokens 150
+memory adjudicate --limit 20
 
 # 检查或执行 SHA-256 / Ed25519 验签自更新（支持 Windows 运行中无中断二进制替换）
 memory upgrade --check
 memory upgrade
 ```
 
-### 6. 环境变量与支持的本地 ONNX 模型
+### 6. 持久化配置 (`config.toml`)、环境变量与本地 ONNX 模型
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `MEMORY_DATA_DIR` | 系统本地数据目录 | 存放 `brain.db`、`cold/`、`models/`、`snapshots/` |
-| `MEMORY_MODEL` | `multilingual-e5-small` | 本地 ONNX 语义向量模型（首次调用自动缓存到本地） |
-| `MEMORY_NO_SEMANTIC` | `false` | 设为 `true`（或传 `--no-semantic`）时切换为纯 FTS5 BM25 零模型模式 |
-| `MEMORY_HTTP_PORT` | `47321` | 本机 HTTP / Streamable MCP 端口 |
-| `MEMORY_AGENT` | `cli` | 写入 SHA-256 审计链的 Agent 来源标识 |
-| `MEMORY_BACKUP_KEY` | — | `backup` / `restore-snapshot` 加解密口令 |
-| `MEMORY_LLM_PROVIDER` / `MEMORY_LLM_BASE_URL` / `MEMORY_LLM_API_KEY` / `MEMORY_LLM_MODEL` | `openai` | 可选的后台异步蒸馏（`memory distill`）LLM 接口配置 |
+可通过 `memory config init --from-env` 或 `memory config set <key> <val>` 将配置持久化至 `<data_dir>/config.toml`（环境变量优先级始终高于配置文件）：
+
+| 环境变量 | 配置项 (`config.toml`) | 默认值 | 说明 |
+|---|---|---|---|
+| `MEMORY_DATA_DIR` | — | 系统本地数据目录 | 存放 `brain.db`、`cold/`、`models/`、`snapshots/`、`config.toml` |
+| `MEMORY_MODEL` | — | `multilingual-e5-small` | 本地 ONNX 语义向量模型（首次调用自动缓存到本地） |
+| `MEMORY_NO_SEMANTIC` | — | `false` | 设为 `true`（或 `--no-semantic`）时切换为纯 FTS5 BM25 零模型模式 |
+| `MEMORY_HTTP_PORT` | — | `47321` | 本机 HTTP / `/ui` / Streamable MCP 端口 |
+| `MEMORY_AUTO_DISTILL` | `daemon.auto_distill` | `true` | 开启后台守护进程空闲（`>=45s`）锁外自动蒸馏 |
+| `MEMORY_BACKUP_KEY` | — | — | `backup` / `restore-snapshot` 加解密口令 |
+| `MEMORY_SYNC_KEY` | `sync.dir` | — | 无服务端 `.sbo` 多端 E2EE 同步口令与共享目录 |
+| `MEMORY_LLM_PROVIDER` / `BASE_URL` / `API_KEY` / `MODEL` | `llm.*` | `openai` | `distill`、`compact`、`adjudicate` 与后台自动蒸馏 LLM 接口 |
 
 **内置支持的本地 ONNX 模型（`--model` / `MEMORY_MODEL`）**：
 `multilingual-e5-small` *（默认，384 维）* · `multilingual-e5-base` *（768 维）* · `multilingual-e5-large` *（1024 维）* · `bge-small-zh-v1.5` *（512 维）* · `bge-large-zh-v1.5` *（1024 维）* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *（384 维）* · `jina-embeddings-v2-base-code` *（768 维）*。
