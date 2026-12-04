@@ -30,13 +30,17 @@ fn bench_vector_pool_5k(c: &mut Criterion) {
         } else {
             "global".to_string()
         };
-        pool.upsert(i as i64, format!("c_{i:08x}"), scope, ClaimKind::Fact, &base);
+        pool.upsert(
+            i as i64,
+            format!("c_{i:08x}"),
+            scope,
+            ClaimKind::Fact,
+            &base,
+        );
     }
 
     c.bench_function("vector_pool_5k_top100_scoped", |bencher| {
-        bencher.iter(|| {
-            pool.search_top_k_scoped(black_box(&base), 100, Some("proj:memory"), false)
-        })
+        bencher.iter(|| pool.search_top_k_scoped(black_box(&base), 100, Some("proj:memory"), false))
     });
 }
 
@@ -46,8 +50,16 @@ fn bench_warm_recall(c: &mut Criterion) {
     let mut engine = MemoryEngine::open(Store::open(dir.path()).unwrap(), emb).unwrap();
     let ops: Vec<CommitOp> = (0..200)
         .map(|i| CommitOp::Add {
-            k: if i % 5 == 0 { ClaimKind::Rule } else { ClaimKind::Fact },
-            s: if i % 2 == 0 { "proj:memory".into() } else { "global".into() },
+            k: if i % 5 == 0 {
+                ClaimKind::Rule
+            } else {
+                ClaimKind::Fact
+            },
+            s: if i % 2 == 0 {
+                "proj:memory".into()
+            } else {
+                "global".into()
+            },
             c: format!("Atomic claim #{i}: SQLite WAL hybrid RRF benchmark item token_{i}."),
             tags: vec![format!("tag_{}", i % 10)],
             sup: vec![],
@@ -73,5 +85,10 @@ fn bench_warm_recall(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_simd_dot, bench_vector_pool_5k, bench_warm_recall);
+criterion_group!(
+    benches,
+    bench_simd_dot,
+    bench_vector_pool_5k,
+    bench_warm_recall
+);
 criterion_main!(benches);

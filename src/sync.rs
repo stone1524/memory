@@ -152,11 +152,7 @@ pub fn ensure_device_id(store: &Store) -> Result<String> {
 }
 
 /// Push local claims/edges/L0 deltas since the last watermark into a new immutable encrypted `.sbo` frame.
-pub fn sync_push(
-    store: &Store,
-    sync_dir: &Path,
-    passphrase: &str,
-) -> Result<serde_json::Value> {
+pub fn sync_push(store: &Store, sync_dir: &Path, passphrase: &str) -> Result<serde_json::Value> {
     let device_id = ensure_device_id(store)?;
     let last_seq: u64 = store
         .get_kv("sync_push_seq")?
@@ -473,9 +469,7 @@ pub fn sync_pull(
             max_seq_applied = max_seq_applied.max(seq);
             frames_applied += 1;
         }
-        engine
-            .store
-            .set_kv(&wm_key, &max_seq_applied.to_string())?;
+        engine.store.set_kv(&wm_key, &max_seq_applied.to_string())?;
     }
 
     if frames_applied > 0 {

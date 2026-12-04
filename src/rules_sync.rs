@@ -144,19 +144,10 @@ pub fn run_sync_rules(
     let resolved_scope = explicit_scope
         .map(String::from)
         .or_else(|| detect_git_scope(repo_dir));
-    let (block, count, digest) =
-        render_rules_block(engine, resolved_scope.as_deref(), budget)?;
+    let (block, count, digest) = render_rules_block(engine, resolved_scope.as_deref(), budget)?;
 
-    let want_all = targets.is_empty()
-        || targets
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("all"));
-    let want = |name: &str| {
-        want_all
-            || targets
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(name))
-    };
+    let want_all = targets.is_empty() || targets.iter().any(|t| t.eq_ignore_ascii_case("all"));
+    let want = |name: &str| want_all || targets.iter().any(|t| t.eq_ignore_ascii_case(name));
 
     let candidates: Vec<(&str, PathBuf, bool)> = vec![
         ("agents", repo_dir.join("AGENTS.md"), false),

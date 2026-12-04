@@ -357,10 +357,7 @@ fn extract_snippet_from_jsonl_record(v: &Value) -> Option<String> {
         .and_then(|r| r.as_str())
         .unwrap_or("");
     let role_low = role.to_ascii_lowercase();
-    if role_low.contains("tool_result")
-        || role_low.contains("system")
-        || role_low == "generic"
-    {
+    if role_low.contains("tool_result") || role_low.contains("system") || role_low == "generic" {
         return None;
     }
 

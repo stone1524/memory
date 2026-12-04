@@ -261,7 +261,10 @@ impl MemoryEngine {
                     }
                 }
                 if hist && !missing.is_empty() {
-                    for c in self.store.search_cold_archives(None, Some(&missing), missing.len())? {
+                    for c in self
+                        .store
+                        .search_cold_archives(None, Some(&missing), missing.len())?
+                    {
                         cold_ids.insert(c.id.clone());
                         claims.push(c);
                     }
@@ -292,7 +295,8 @@ impl MemoryEngine {
             };
             let mut raw_claims = self.store.fetch_claims_by_rowids(&rowids)?;
             if hist {
-                let existing_ids: HashSet<String> = raw_claims.iter().map(|c| c.id.clone()).collect();
+                let existing_ids: HashSet<String> =
+                    raw_claims.iter().map(|c| c.id.clone()).collect();
                 for c in self.store.search_cold_archives(None, None, 50)? {
                     if !existing_ids.contains(&c.id) {
                         cold_ids.insert(c.id.clone());
@@ -389,7 +393,10 @@ impl MemoryEngine {
         let mut raw_claims = self.store.fetch_claims_by_rowids(&fetch_ids)?;
         if hist {
             let existing_ids: HashSet<String> = raw_claims.iter().map(|c| c.id.clone()).collect();
-            for c in self.store.search_cold_archives(Some(query_text), None, 30)? {
+            for c in self
+                .store
+                .search_cold_archives(Some(query_text), None, 30)?
+            {
                 if !existing_ids.contains(&c.id) {
                     cold_ids.insert(c.id.clone());
                     raw_claims.push(c);
@@ -451,13 +458,14 @@ impl MemoryEngine {
             };
             let path_boost = path_tag_boost(&c.tags, query_text, req.files.as_deref());
             let claim_low = c.claim.to_lowercase();
-            let ident_boost = if (!q_low.is_empty() && q_low.chars().count() >= 4 && claim_low.contains(&q_low))
-                || exact_tokens.iter().any(|t| claim_low.contains(t.as_str()))
-            {
-                1.20
-            } else {
-                1.0
-            };
+            let ident_boost =
+                if (!q_low.is_empty() && q_low.chars().count() >= 4 && claim_low.contains(&q_low))
+                    || exact_tokens.iter().any(|t| claim_low.contains(t.as_str()))
+                {
+                    1.20
+                } else {
+                    1.0
+                };
             let kind_boost = c.kind.retrieval_boost();
             let sc = base
                 * kind_boost
@@ -523,7 +531,15 @@ impl MemoryEngine {
         }
 
         let explain_ref = if want_explain { Some(&explains) } else { None };
-        self.pack_hits(filtered, Some(&final_scores), explain_ref, &cold_ids, budget, hist, now)
+        self.pack_hits(
+            filtered,
+            Some(&final_scores),
+            explain_ref,
+            &cold_ids,
+            budget,
+            hist,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1422,11 +1438,9 @@ impl MemoryEngine {
         let remaining = limit.saturating_sub(items.len());
         let mut near_count = 0usize;
         if remaining > 0 {
-            let near_pairs = self.pool.find_near_conflict_pairs(
-                near_floor,
-                DEDUP_COS_THRESHOLD,
-                remaining * 4,
-            );
+            let near_pairs =
+                self.pool
+                    .find_near_conflict_pairs(near_floor, DEDUP_COS_THRESHOLD, remaining * 4);
             for (aid, bid, scope, cos) in near_pairs {
                 if items.len() >= limit {
                     break;
@@ -1483,7 +1497,9 @@ fn extract_exact_code_tokens(query: &str) -> Vec<String> {
         .split_whitespace()
         .filter_map(|raw| {
             let clean = raw
-                .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | ':'))
+                .trim_matches(|c: char| {
+                    !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | ':')
+                })
                 .to_lowercase();
             let is_tech = clean.len() >= 4
                 && clean.is_ascii()

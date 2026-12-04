@@ -219,7 +219,11 @@ async fn rest_resolve(
     let agent = extract_agent(&headers);
     let a_id = body["a_id"].as_str().unwrap_or("").trim().to_string();
     let b_id = body["b_id"].as_str().unwrap_or("").trim().to_string();
-    let action = body["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let action = body["action"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if a_id.is_empty() || b_id.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -234,15 +238,21 @@ async fn rest_resolve(
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({"isError": true, "m": "action must be supersede_a|supersede_b|contradict|coexist"})),
+                Json(
+                    json!({"isError": true, "m": "action must be supersede_a|supersede_b|contradict|coexist"}),
+                ),
             ));
         }
     };
     let mut verdicts = HashMap::new();
     verdicts.insert(0usize, verdict);
     let mut guard = state.engine.lock().await;
-    match crate::southbound::apply_pair_adjudications(&mut guard, &[(a_id, b_id)], &verdicts, &agent)
-    {
+    match crate::southbound::apply_pair_adjudications(
+        &mut guard,
+        &[(a_id, b_id)],
+        &verdicts,
+        &agent,
+    ) {
         Ok(res) => {
             if let Ok(mut snap) = state.boot_etag_snap.write() {
                 *snap = guard.current_boot_etag();

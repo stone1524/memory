@@ -123,8 +123,26 @@ pub fn tokenize_for_fts(input: &str) -> String {
 fn is_query_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "的" | "了" | "是" | "在" | "和" | "与" | "或" | "吗" | "呢" | "吧" | "啊"
-            | "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into" | "are" | "was"
+        "的" | "了"
+            | "是"
+            | "在"
+            | "和"
+            | "与"
+            | "或"
+            | "吗"
+            | "呢"
+            | "吧"
+            | "啊"
+            | "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "into"
+            | "are"
+            | "was"
     )
 }
 
@@ -232,8 +250,8 @@ pub fn build_fts_queries(query: &str) -> (Option<String>, Option<String>) {
         }
     };
 
-    let prim_expr = dedup_format(primary.clone(), true, 20)
-        .or_else(|| dedup_format(primary, false, 20));
+    let prim_expr =
+        dedup_format(primary.clone(), true, 20).or_else(|| dedup_format(primary, false, 20));
     let bg_expr = dedup_format(bigrams, true, 16);
     (prim_expr, bg_expr)
 }
@@ -896,7 +914,8 @@ impl Store {
         db_paths.sort();
         db_paths.reverse(); // newest cold shards first
 
-        let id_set: Option<HashSet<&str>> = ids.map(|list| list.iter().map(String::as_str).collect());
+        let id_set: Option<HashSet<&str>> =
+            ids.map(|list| list.iter().map(String::as_str).collect());
         let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
         let q_terms: Vec<String> = q_clean
             .map(|q| {
@@ -952,17 +971,15 @@ impl Store {
                 if q_terms.is_empty() && q_low.is_none() {
                     scored.push((0.01, c));
                 } else {
-                    let hay = format!("{} {} {}", c.claim, c.scope, c.tags.join(" ")).to_lowercase();
+                    let hay =
+                        format!("{} {} {}", c.claim, c.scope, c.tags.join(" ")).to_lowercase();
                     let mut hits = 0usize;
                     for t in &q_terms {
                         if hay.contains(t.as_str()) {
                             hits += 1;
                         }
                     }
-                    let exact = q_low
-                        .as_deref()
-                        .map(|ql| hay.contains(ql))
-                        .unwrap_or(false);
+                    let exact = q_low.as_deref().map(|ql| hay.contains(ql)).unwrap_or(false);
                     if hits > 0 || exact {
                         let denom = q_terms.len().max(1) as f32;
                         let s = (hits as f32 / denom) * 0.015 + if exact { 0.01 } else { 0.0 };

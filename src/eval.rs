@@ -59,7 +59,9 @@ pub fn load_eval_cases(path: &Path) -> Result<Vec<EvalCase>> {
     let raw = std::fs::read_to_string(path)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(MemoryError::InvalidArgs("eval dataset file is empty".into()));
+        return Err(MemoryError::InvalidArgs(
+            "eval dataset file is empty".into(),
+        ));
     }
     if trimmed.starts_with('[') {
         serde_json::from_str(trimmed)
@@ -111,8 +113,8 @@ pub fn run_eval(engine: &mut MemoryEngine, cases: &[EvalCase]) -> Result<EvalSum
 
         let mut hit_rank: Option<usize> = None;
         for (idx, h) in resp.h.iter().enumerate() {
-            let id_match = !case.expect_ids.is_empty()
-                && case.expect_ids.iter().any(|eid| eid == &h.i);
+            let id_match =
+                !case.expect_ids.is_empty() && case.expect_ids.iter().any(|eid| eid == &h.i);
             let txt_match = !case.expect_contains.is_empty()
                 && case
                     .expect_contains

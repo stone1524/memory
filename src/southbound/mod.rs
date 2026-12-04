@@ -84,7 +84,11 @@ impl LlmConfig {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let p = file_cfg.llm.provider.trim();
-                if p.is_empty() { None } else { Some(p.to_string()) }
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
             })
             .unwrap_or_else(|| "openai".into())
             .to_lowercase();
@@ -93,7 +97,11 @@ impl LlmConfig {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let u = file_cfg.llm.base_url.trim();
-                if u.is_empty() { None } else { Some(u.to_string()) }
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u.to_string())
+                }
             })
             .unwrap_or_else(|| match provider.as_str() {
                 "anthropic" => "https://api.anthropic.com/v1/messages".into(),
@@ -106,7 +114,11 @@ impl LlmConfig {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let k = file_cfg.llm.api_key.trim();
-                if k.is_empty() { None } else { Some(k.to_string()) }
+                if k.is_empty() {
+                    None
+                } else {
+                    Some(k.to_string())
+                }
             })
             .unwrap_or_default();
         let model = std::env::var("MEMORY_LLM_MODEL")
@@ -114,14 +126,19 @@ impl LlmConfig {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 let m = file_cfg.llm.model.trim();
-                if m.is_empty() { None } else { Some(m.to_string()) }
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(m.to_string())
+                }
             })
             .unwrap_or_else(|| match provider.as_str() {
                 "anthropic" => "claude-3-5-haiku-latest".into(),
                 "gemini" => "gemini-2.5-flash".into(),
                 _ => "gpt-4o-mini".into(),
             });
-        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost") {
+        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")
+        {
             return Err(MemoryError::InvalidArgs(
                 "MEMORY_LLM_API_KEY (or config.toml [llm].api_key) is required for non-local endpoints"
                     .into(),
@@ -823,19 +840,16 @@ pub async fn run_compact_claims(
              ORDER BY token_est DESC
              LIMIT ?3",
         )?;
-        stmt.query_map(
-            params![now, min_tokens as i64, (limit * 2) as i64],
-            |r| {
-                let kind_i: i64 = r.get(4)?;
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)? as u32,
-                    ClaimKind::from_i64(kind_i).as_str().to_string(),
-                ))
-            },
-        )?
+        stmt.query_map(params![now, min_tokens as i64, (limit * 2) as i64], |r| {
+            let kind_i: i64 = r.get(4)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? as u32,
+                ClaimKind::from_i64(kind_i).as_str().to_string(),
+            ))
+        })?
         .filter_map(|r| r.ok())
         .filter(|(id, ..)| !superseded.contains(id))
         .take(limit)

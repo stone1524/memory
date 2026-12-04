@@ -1,5 +1,7 @@
 use half::f16;
-use memory::config::{MemoryConfig, load_config, redacted_config_json, save_config, set_config_key};
+use memory::config::{
+    MemoryConfig, load_config, redacted_config_json, save_config, set_config_key,
+};
 use memory::core::{ClaimKind, CommitOp, CommitReq, RecallReq};
 use memory::engine::MemoryEngine;
 use memory::eval::run_builtin_eval;
@@ -43,7 +45,12 @@ fn test_config_toml_roundtrip_and_redaction() {
     let dir = TempDir::new().unwrap();
     let mut cfg = MemoryConfig::default();
     set_config_key(&mut cfg, "llm.provider", "openai").unwrap();
-    set_config_key(&mut cfg, "llm.base_url", "http://127.0.0.1:11434/v1/chat/completions").unwrap();
+    set_config_key(
+        &mut cfg,
+        "llm.base_url",
+        "http://127.0.0.1:11434/v1/chat/completions",
+    )
+    .unwrap();
     set_config_key(&mut cfg, "llm.api_key", "sk-secret1234567890abcd").unwrap();
     set_config_key(&mut cfg, "llm.model", "deepseek-v4.1-flash").unwrap();
     set_config_key(&mut cfg, "daemon.auto_distill", "false").unwrap();
@@ -57,7 +64,12 @@ fn test_config_toml_roundtrip_and_redaction() {
 
     let view = redacted_config_json(&loaded, &path);
     assert_eq!(view["llm"]["api_key_set"], true);
-    assert!(!view["llm"]["api_key"].as_str().unwrap().contains("secret1234"));
+    assert!(
+        !view["llm"]["api_key"]
+            .as_str()
+            .unwrap()
+            .contains("secret1234")
+    );
 
     // Resolve should work from config.toml even without env vars (localhost endpoint)
     let resolved = LlmConfig::from_env_or_config(dir.path());
@@ -130,7 +142,12 @@ async fn test_fused_boot_context_single_ipc() {
     )
     .await
     .unwrap();
-    assert!(res["boot"]["l0"]["rules"].as_str().unwrap().contains("Never delete"));
+    assert!(
+        res["boot"]["l0"]["rules"]
+            .as_str()
+            .unwrap()
+            .contains("Never delete")
+    );
     assert_eq!(res["recall"]["h"].as_array().unwrap().len(), 1);
 }
 
@@ -146,7 +163,11 @@ fn test_weighted_fts_explain_and_mcp_schema_budget() {
         "MCP tools/list schema exceeded 8000 bytes: {schema_bytes}"
     );
     // `explain` must NOT leak into MCP schema
-    assert!(!serde_json::to_string(&tools).unwrap().contains("\"explain\""));
+    assert!(
+        !serde_json::to_string(&tools)
+            .unwrap()
+            .contains("\"explain\"")
+    );
 
     // 2. Verify `--explain` populates per-channel breakdown & exact identifier boost
     let dir = TempDir::new().unwrap();
@@ -159,7 +180,8 @@ fn test_weighted_fts_explain_and_mcp_schema_budget() {
                     CommitOp::Add {
                         k: ClaimKind::Rule,
                         s: "proj:memory".into(),
-                        c: "Use dot_f16_f32_avx2_f16c for SIMD vector acceleration on x86_64.".into(),
+                        c: "Use dot_f16_f32_avx2_f16c for SIMD vector acceleration on x86_64."
+                            .into(),
                         tags: vec!["path:src/search/*.rs".into()],
                         sup: vec![],
                         dep: vec![],
@@ -424,7 +446,12 @@ fn test_sync_rules_idempotent_projection() {
     )
     .unwrap();
     assert_eq!(dry["files"][0]["status"], "dry_run");
-    assert!(!repo_dir.path().join(".cursor/rules/memory-rules.mdc").exists());
+    assert!(
+        !repo_dir
+            .path()
+            .join(".cursor/rules/memory-rules.mdc")
+            .exists()
+    );
 
     // Real run updates AGENTS.md (preserving human header) and creates Cursor MDC
     let first = run_sync_rules(
@@ -468,7 +495,8 @@ fn test_serverless_e2ee_multi_device_sync_and_tamper_rejection() {
     let key = "super-secret-sync-passphrase-2026";
 
     let emb: Arc<dyn Embedder> = Arc::new(TestHashEmbedder::new(64));
-    let mut eng_a = MemoryEngine::open(Store::open(dev_a_dir.path()).unwrap(), emb.clone()).unwrap();
+    let mut eng_a =
+        MemoryEngine::open(Store::open(dev_a_dir.path()).unwrap(), emb.clone()).unwrap();
     let mut eng_b = MemoryEngine::open(Store::open(dev_b_dir.path()).unwrap(), emb).unwrap();
 
     // Device A commits L0 + claim
@@ -542,7 +570,10 @@ fn test_serverless_e2ee_multi_device_sync_and_tamper_rejection() {
 async fn test_embedded_ui_console_and_http_graph_routes() {
     let html = embedded_ui_html();
     assert!(html.contains("memory — Local AI Memory Kernel Console"));
-    assert!(!html.contains("https://cdn."), "UI must be 100% zero-CDN self-contained");
+    assert!(
+        !html.contains("https://cdn."),
+        "UI must be 100% zero-CDN self-contained"
+    );
 
     let dir = TempDir::new().unwrap();
     let emb: Arc<dyn Embedder> = Arc::new(TestHashEmbedder::new(64));

@@ -4,9 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use memory::backup::{
     create_encrypted_backup, export_memory, import_obsidian_vault, restore_encrypted_backup,
 };
-use memory::config::{
-    config_path, load_config, redacted_config_json, save_config, set_config_key,
-};
+use memory::config::{config_path, load_config, redacted_config_json, save_config, set_config_key};
 use memory::core::{
     BUILD_ID, BootReq, ClaimKind, CommitOp, CommitReq, MemoryError, OpsAction, OpsReq, RecallReq,
     Result, VERSION,

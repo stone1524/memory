@@ -75,11 +75,14 @@ jobs:
         run: sha256sum memory-* > SHA256SUMS.txt
 
       - name: Sign release binaries with Ed25519 (when signing key secret is configured)
-        if: ${{ secrets.MEMORY_RELEASE_SIGNING_KEY != '' }}
         working-directory: dist
         env:
           SIGNING_KEY_PEM: ${{ secrets.MEMORY_RELEASE_SIGNING_KEY }}
         run: |
+          if [ -z "$SIGNING_KEY_PEM" ]; then
+            echo "MEMORY_RELEASE_SIGNING_KEY not configured; skipping optional .sig signing"
+            exit 0
+          fi
           printf '%s\n' "$SIGNING_KEY_PEM" > /tmp/ed25519.pem
           chmod 600 /tmp/ed25519.pem
           for f in memory-*; do
@@ -146,7 +149,6 @@ jobs:
 
   publish-npm:
     needs: publish
-    if: ${{ secrets.NPM_TOKEN != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -154,8 +156,13 @@ jobs:
         with:
           node-version: "20"
           registry-url: "https://registry.npmjs.org"
-      - name: Publish @stone1524/memory wrapper to npm
+      - name: Publish @stone1524/memory wrapper to npm (when NPM_TOKEN is configured)
         working-directory: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not configured; skipping npm publish"
+            exit 0
+          fi
+          npm publish --access public

@@ -143,7 +143,8 @@ pub fn set_config_key(cfg: &mut MemoryConfig, key: &str, value: &str) -> Result<
         "llm.api_key" => cfg.llm.api_key = v.to_string(),
         "llm.model" => cfg.llm.model = v.to_string(),
         "daemon.auto_distill" => {
-            cfg.daemon.auto_distill = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            cfg.daemon.auto_distill =
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
         "daemon.idle_sleep_secs" => {
             cfg.daemon.idle_sleep_secs = v.parse::<u64>().map_err(|_| {
@@ -207,7 +208,10 @@ pub fn render_config_toml(cfg: &MemoryConfig) -> String {
     ));
     out.push_str("[sync]\n");
     out.push_str(&format!("dir = {}\n", toml_quote(&cfg.sync.dir)));
-    out.push_str(&format!("device_id = {}\n\n", toml_quote(&cfg.sync.device_id)));
+    out.push_str(&format!(
+        "device_id = {}\n\n",
+        toml_quote(&cfg.sync.device_id)
+    ));
     out.push_str("[backup]\n");
     out.push_str(&format!("dir = {}\n", toml_quote(&cfg.backup.dir)));
     out
