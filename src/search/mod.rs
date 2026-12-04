@@ -1,0 +1,457 @@
+//! Local ONNX semantic embeddings (lazy-loaded INT8 multilingual) and contiguous f16 vector pool.
+
+#[cfg(feature = "semantic")]
+use crate::core::MemoryError;
+use crate::core::{ClaimKind, Result};
+use crate::store::Store;
+use half::f16;
+use rusqlite::params;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(feature = "semantic")]
+use std::sync::OnceLock;
+
+pub trait Embedder: Send + Sync {
+    fn model_fingerprint(&self) -> &str;
+    fn dim(&self) -> usize;
+    fn is_semantic(&self) -> bool;
+    fn encode_query(&self, text: &str) -> Result<Vec<f32>>;
+    fn encode_passage(&self, text: &str) -> Result<Vec<f32>>;
+    fn prewarm(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-dependency lexical-only embedder (used when `--no-semantic` or in offline unit tests).
+pub struct LexicalOnlyEmbedder;
+
+impl Embedder for LexicalOnlyEmbedder {
+    fn model_fingerprint(&self) -> &str {
+        "lexical-only"
+    }
+    fn dim(&self) -> usize {
+        0
+    }
+    fn is_semantic(&self) -> bool {
+        false
+    }
+    fn encode_query(&self, _text: &str) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+    fn encode_passage(&self, _text: &str) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Deterministic lightweight hash-projection embedder strictly for fast deterministic unit/benchmark tests.
+pub struct TestHashEmbedder {
+    dim: usize,
+}
+
+impl TestHashEmbedder {
+    pub fn new(dim: usize) -> Self {
+        Self { dim }
+    }
+
+    fn project(&self, text: &str) -> Vec<f32> {
+        let mut v = vec![0.0f32; self.dim];
+        let tokens = crate::store::tokenize_for_fts(text);
+        for tok in tokens.split_whitespace() {
+            let mut h: u64 = 14695981039346656037;
+            for b in tok.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+            let idx = (h as usize) % self.dim;
+            let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+            v[idx] += sign;
+        }
+        l2_normalize(&mut v);
+        v
+    }
+}
+
+impl Embedder for TestHashEmbedder {
+    fn model_fingerprint(&self) -> &str {
+        "test-hash-64"
+    }
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn is_semantic(&self) -> bool {
+        true
+    }
+    fn encode_query(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.project(text))
+    }
+    fn encode_passage(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.project(text))
+    }
+}
+
+#[cfg(feature = "semantic")]
+pub struct LocalOnnxEmbedder {
+    model_name: String,
+    fingerprint: String,
+    dim: usize,
+    use_e5_prefix: bool,
+    cache_dir: PathBuf,
+    inner: OnceLock<std::result::Result<std::sync::Mutex<fastembed::TextEmbedding>, String>>,
+}
+
+#[cfg(feature = "semantic")]
+impl LocalOnnxEmbedder {
+    pub fn new(model_name: Option<&str>, cache_dir: PathBuf) -> Self {
+        let chosen = model_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("multilingual-e5-small");
+        let (dim, use_e5_prefix) = match chosen.to_lowercase().as_str() {
+            "bge-small-zh-v1.5" | "baai/bge-small-zh-v1.5" => (512, false),
+            "bge-m3" | "baai/bge-m3" => (1024, false),
+            "all-minilm-l6-v2" => (384, false),
+            _ => (384, true), // multilingual-e5-small
+        };
+        Self {
+            model_name: chosen.to_string(),
+            fingerprint: format!("fastembed:{chosen}:{dim}"),
+            dim,
+            use_e5_prefix,
+            cache_dir,
+            inner: OnceLock::new(),
+        }
+    }
+
+    fn resolve_enum(&self) -> fastembed::EmbeddingModel {
+        match self.model_name.to_lowercase().as_str() {
+            "bge-small-zh-v1.5" | "baai/bge-small-zh-v1.5" => {
+                fastembed::EmbeddingModel::BGESmallZHV15
+            }
+            "bge-m3" | "baai/bge-m3" => fastembed::EmbeddingModel::BGEM3,
+            "all-minilm-l6-v2" => fastembed::EmbeddingModel::AllMiniLML6V2,
+            _ => fastembed::EmbeddingModel::MultilingualE5Small,
+        }
+    }
+
+    fn get_or_init(&self) -> Result<&std::sync::Mutex<fastembed::TextEmbedding>> {
+        let res = self.inner.get_or_init(|| {
+            let _ = std::fs::create_dir_all(&self.cache_dir);
+            let opts = fastembed::InitOptions::new(self.resolve_enum())
+                .with_cache_dir(self.cache_dir.clone())
+                .with_show_download_progress(false);
+            fastembed::TextEmbedding::try_new(opts)
+                .map(std::sync::Mutex::new)
+                .map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(m) => Ok(m),
+            Err(e) => Err(MemoryError::Internal(format!(
+                "onnx embedder init failed: {e}"
+            ))),
+        }
+    }
+
+    fn encode_raw(&self, text: &str) -> Result<Vec<f32>> {
+        let mutex = self.get_or_init()?;
+        let guard = mutex
+            .lock()
+            .map_err(|_| MemoryError::Internal("embedder mutex poisoned".into()))?;
+        let mut vecs = guard
+            .embed(vec![text.to_string()], None)
+            .map_err(|e| MemoryError::Internal(format!("onnx encode failed: {e}")))?;
+        let mut v = vecs.pop().unwrap_or_default();
+        l2_normalize(&mut v);
+        Ok(v)
+    }
+}
+
+#[cfg(feature = "semantic")]
+impl Embedder for LocalOnnxEmbedder {
+    fn model_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn is_semantic(&self) -> bool {
+        true
+    }
+    fn encode_query(&self, text: &str) -> Result<Vec<f32>> {
+        if self.use_e5_prefix {
+            self.encode_raw(&format!("query: {text}"))
+        } else {
+            self.encode_raw(text)
+        }
+    }
+    fn encode_passage(&self, text: &str) -> Result<Vec<f32>> {
+        if self.use_e5_prefix {
+            self.encode_raw(&format!("passage: {text}"))
+        } else {
+            self.encode_raw(text)
+        }
+    }
+    fn prewarm(&self) -> Result<()> {
+        let _ = self.get_or_init()?;
+        Ok(())
+    }
+}
+
+pub fn build_embedder(
+    semantic: bool,
+    model: Option<&str>,
+    cache_dir: PathBuf,
+) -> Arc<dyn Embedder> {
+    if !semantic {
+        return Arc::new(LexicalOnlyEmbedder);
+    }
+    #[cfg(feature = "semantic")]
+    {
+        Arc::new(LocalOnnxEmbedder::new(model, cache_dir))
+    }
+    #[cfg(not(feature = "semantic"))]
+    {
+        let _ = (model, cache_dir);
+        Arc::new(LexicalOnlyEmbedder)
+    }
+}
+
+pub fn l2_normalize(v: &mut [f32]) {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq > 1e-12 {
+        let inv = norm_sq.sqrt().recip();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+pub fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 2);
+    for &x in v {
+        out.extend_from_slice(&f16::from_f32(x).to_le_bytes());
+    }
+    out
+}
+
+pub fn f16_bytes_to_f16_vec(bytes: &[u8]) -> Vec<f16> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| f16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct VecSlot {
+    rowid: i64,
+    claim_id: String,
+    scope: String,
+    #[allow(dead_code)]
+    kind: ClaimKind,
+}
+
+/// Contiguous in-memory f16 vector pool for sub-millisecond SIMD-friendly cosine similarity.
+pub struct VectorPool {
+    dim: usize,
+    slots: Vec<VecSlot>,
+    /// Flat row-major buffer of length `slots.len() * dim`.
+    data: Vec<f16>,
+    id_to_idx: HashMap<String, usize>,
+}
+
+impl VectorPool {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            slots: Vec::new(),
+            data: Vec::new(),
+            id_to_idx: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn load_from_store(store: &Store, model_fp: &str, dim: usize) -> Result<Self> {
+        let mut pool = Self::new(dim);
+        if dim == 0 {
+            return Ok(pool);
+        }
+        let mut stmt = store.conn.prepare(
+            "SELECT c.rowid, c.id, c.scope, c.kind, v.vec_f16
+             FROM vectors v
+             JOIN claims c ON c.id = v.claim_id
+             WHERE v.model_fp = ?1 AND v.dim = ?2 AND c.invalidated_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![model_fp, dim as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                ClaimKind::from_i64(r.get::<_, i64>(3)?),
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (rowid, id, scope, kind, bytes) = row?;
+            let vec_f16 = f16_bytes_to_f16_vec(&bytes);
+            if vec_f16.len() == dim {
+                let idx = pool.slots.len();
+                pool.slots.push(VecSlot {
+                    rowid,
+                    claim_id: id.clone(),
+                    scope,
+                    kind,
+                });
+                pool.data.extend_from_slice(&vec_f16);
+                pool.id_to_idx.insert(id, idx);
+            }
+        }
+        Ok(pool)
+    }
+
+    pub fn upsert(
+        &mut self,
+        rowid: i64,
+        claim_id: String,
+        scope: String,
+        kind: ClaimKind,
+        vec: &[f32],
+    ) {
+        if self.dim == 0 || vec.len() != self.dim {
+            return;
+        }
+        if let Some(&idx) = self.id_to_idx.get(&claim_id) {
+            self.slots[idx] = VecSlot {
+                rowid,
+                claim_id,
+                scope,
+                kind,
+            };
+            let base = idx * self.dim;
+            for (i, &val) in vec.iter().enumerate() {
+                self.data[base + i] = f16::from_f32(val);
+            }
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(VecSlot {
+                rowid,
+                claim_id: claim_id.clone(),
+                scope,
+                kind,
+            });
+            for &val in vec {
+                self.data.push(f16::from_f32(val));
+            }
+            self.id_to_idx.insert(claim_id, idx);
+        }
+    }
+
+    pub fn remove(&mut self, claim_id: &str) {
+        let Some(idx) = self.id_to_idx.remove(claim_id) else {
+            return;
+        };
+        let last = self.slots.len() - 1;
+        if idx != last {
+            let moved_id = self.slots[last].claim_id.clone();
+            self.slots.swap(idx, last);
+            let dst = idx * self.dim;
+            let src = last * self.dim;
+            for i in 0..self.dim {
+                self.data[dst + i] = self.data[src + i];
+            }
+            self.id_to_idx.insert(moved_id, idx);
+        }
+        self.slots.pop();
+        self.data.truncate(self.slots.len() * self.dim);
+    }
+
+    /// Top-K cosine search using partial selection (`select_nth_unstable_by`, O(N)).
+    pub fn search_top_k(
+        &self,
+        query: &[f32],
+        k: usize,
+        scope_prefix: Option<&str>,
+    ) -> Vec<(i64, String, f32)> {
+        if self.dim == 0 || query.len() != self.dim || self.slots.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(i64, String, f32)> = Vec::with_capacity(self.slots.len());
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(pref) = scope_prefix {
+                if !scope_matches(&slot.scope, pref) {
+                    continue;
+                }
+            }
+            let slice = &self.data[idx * self.dim..(idx + 1) * self.dim];
+            let cos = dot_f16_f32(slice, query);
+            scored.push((slot.rowid, slot.claim_id.clone(), cos));
+        }
+        if scored.len() > k {
+            scored.select_nth_unstable_by(k, |a, b| {
+                b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(k);
+        }
+        scored.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+    }
+
+    /// Find nearest active claims in the exact same scope (real-time ingestion dedup & conflict gate).
+    pub fn nearest_in_scope(&self, vec: &[f32], scope: &str, top_k: usize) -> Vec<(String, f32)> {
+        if self.dim == 0 || vec.len() != self.dim || self.slots.is_empty() {
+            return Vec::new();
+        }
+        let mut scored = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.scope != scope {
+                continue;
+            }
+            let slice = &self.data[idx * self.dim..(idx + 1) * self.dim];
+            let cos = dot_f16_f32(slice, vec);
+            if cos >= 0.80 {
+                scored.push((slot.claim_id.clone(), cos));
+            }
+        }
+        scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(top_k);
+        scored
+    }
+}
+
+#[inline]
+fn dot_f16_f32(a: &[f16], b: &[f32]) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let chunks = a.len() / 4;
+    for i in 0..chunks {
+        let j = i * 4;
+        acc0 += a[j].to_f32() * b[j];
+        acc1 += a[j + 1].to_f32() * b[j + 1];
+        acc2 += a[j + 2].to_f32() * b[j + 2];
+        acc3 += a[j + 3].to_f32() * b[j + 3];
+    }
+    let mut sum = (acc0 + acc1) + (acc2 + acc3);
+    for i in (chunks * 4)..a.len() {
+        sum += a[i].to_f32() * b[i];
+    }
+    sum
+}
+
+pub fn scope_matches(actual: &str, filter: &str) -> bool {
+    if filter.is_empty() || filter == "*" {
+        return true;
+    }
+    if filter.ends_with(':') || filter.ends_with('/') {
+        actual.starts_with(filter)
+    } else {
+        actual == filter || actual.starts_with(&format!("{filter}:"))
+    }
+}

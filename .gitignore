@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.db-wal
+*.db-shm
+*.sbk
+.env
+.env.*
+models/
+snapshots/
+cold/

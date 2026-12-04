@@ -1,0 +1,28 @@
+{
+  "name": "@stone1524/memory",
+  "version": "0.1.0",
+  "description": "Zero-prose, ultra-fast Rust memory kernel for AI agents (MCP stdio/HTTP + OpenAPI + CLI)",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "memory": "bin/memory.mjs"
+  },
+  "files": [
+    "bin/memory.mjs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stone1524/memory.git"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "agent-memory",
+    "rust",
+    "sqlite",
+    "rag"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,918 @@
+//! Single-file SQLite WAL truth store, NFKC + jieba-rs FTS5 tokenizer,
+//! SHA-256 hash-chained audit table, forward-only schema migrations, and hot-cold archiving.
+
+use crate::core::{
+    ClaimKind, EdgeRel, MemoryError, Result, estimate_tokens, now_unix, sha256_hex, short_version,
+};
+use jieba_rs::Jieba;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+const AUDIT_GENESIS: [u8; 32] = [0u8; 32];
+
+static JIEBA: OnceLock<Jieba> = OnceLock::new();
+
+fn jieba() -> &'static Jieba {
+    JIEBA.get_or_init(Jieba::new)
+}
+
+fn is_cjk(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+}
+
+/// Deterministic multilingual tokenizer for SQLite FTS5 (`unicode61`):
+/// 1) NFKC normalization (folds full-width Latin/digits/punctuation)
+/// 2) Splits CJK runs using `jieba-rs` search mode + overlapping bigrams for recall
+/// 3) Splits camelCase, snake_case, and hyphenated code tokens so `end-to-end` matches `end to end`.
+pub fn tokenize_for_fts(input: &str) -> String {
+    let normalized: String = input.nfkc().collect();
+    let mut out: Vec<String> = Vec::with_capacity(64);
+    let mut cjk_buf = String::new();
+    let mut ascii_buf = String::new();
+
+    let flush_cjk = |buf: &mut String, tokens: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        // Jieba search-mode words (high precision)
+        for w in jieba().cut_for_search(buf, true) {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_string());
+            }
+        }
+        // CJK bigrams for substring / compound fallback
+        let chars: Vec<char> = buf.chars().collect();
+        if chars.len() == 1 {
+            tokens.push(chars[0].to_string());
+        } else {
+            for win in chars.windows(2) {
+                let mut bg = String::with_capacity(8);
+                bg.push(win[0]);
+                bg.push(win[1]);
+                tokens.push(bg);
+            }
+        }
+        buf.clear();
+    };
+
+    let flush_ascii = |buf: &mut String, tokens: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let lower = buf.to_lowercase();
+        tokens.push(lower.clone());
+        // Split snake_case / hyphenated / dot-separated identifiers
+        if lower.contains(['_', '-', '.', '/', ':']) {
+            for part in lower.split(|c: char| !c.is_alphanumeric()) {
+                if !part.is_empty() {
+                    tokens.push(part.to_string());
+                }
+            }
+        }
+        // Split camelCase segments
+        let mut seg = String::new();
+        for ch in buf.chars() {
+            if ch.is_uppercase() && !seg.is_empty() {
+                tokens.push(seg.to_lowercase());
+                seg.clear();
+            }
+            if ch.is_alphanumeric() {
+                seg.push(ch);
+            } else if !seg.is_empty() {
+                tokens.push(seg.to_lowercase());
+                seg.clear();
+            }
+        }
+        if !seg.is_empty() {
+            tokens.push(seg.to_lowercase());
+        }
+        buf.clear();
+    };
+
+    for ch in normalized.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut out);
+            cjk_buf.push(ch);
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':') {
+            flush_cjk(&mut cjk_buf, &mut out);
+            ascii_buf.push(ch);
+        } else {
+            flush_cjk(&mut cjk_buf, &mut out);
+            flush_ascii(&mut ascii_buf, &mut out);
+        }
+    }
+    flush_cjk(&mut cjk_buf, &mut out);
+    flush_ascii(&mut ascii_buf, &mut out);
+
+    // Deduplicate adjacent identical tokens while preserving term frequencies reasonably
+    let mut deduped = Vec::with_capacity(out.len());
+    let mut seen_run: HashSet<String> = HashSet::new();
+    for tok in out {
+        if seen_run.insert(tok.clone()) {
+            deduped.push(tok);
+        }
+    }
+    deduped.join(" ")
+}
+
+/// Build a safe SQLite FTS5 MATCH expression (OR-joined quoted terms) from a user query.
+pub fn build_fts_query(query: &str) -> Option<String> {
+    let tok_str = tokenize_for_fts(query);
+    let terms: Vec<String> = tok_str
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .take(24)
+        .map(|t| {
+            let escaped = t.replace('"', "");
+            format!("\"{escaped}\"")
+        })
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredClaim {
+    pub rowid: i64,
+    pub id: String,
+    pub kind: ClaimKind,
+    pub scope: String,
+    pub claim: String,
+    pub tags: Vec<String>,
+    pub token_est: u32,
+    pub confidence: f32,
+    pub valid_from: i64,
+    pub expires_at: Option<i64>,
+    pub invalidated_at: Option<i64>,
+    pub version: String,
+    pub hit_count: i64,
+    pub last_hit_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MaintenanceReport {
+    pub expired_marked: usize,
+    pub decayed_archived: usize,
+    pub evicted_to_cold: usize,
+    pub cold_db: Option<String>,
+    pub wal_truncated: bool,
+}
+
+pub struct Store {
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub conn: Connection,
+}
+
+impl Store {
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(data_dir.join("cold"))?;
+        std::fs::create_dir_all(data_dir.join("snapshots"))?;
+        let db_path = data_dir.join("brain.db");
+        let conn = Connection::open(&db_path)?;
+        configure_connection(&conn)?;
+        migrate(&conn)?;
+        Ok(Self {
+            data_dir,
+            db_path,
+            conn,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let tmp = std::env::temp_dir().join(format!("memory_test_{}", now_unix()));
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        migrate(&conn)?;
+        Ok(Self {
+            data_dir: tmp.clone(),
+            db_path: tmp.join("brain.db"),
+            conn,
+        })
+    }
+
+    pub fn generation(&self) -> Result<i64> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'generation'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.and_then(|s| s.parse().ok()).unwrap_or(1))
+    }
+
+    pub fn bump_generation(tx: &Transaction<'_>) -> Result<i64> {
+        let cur: i64 = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'generation'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let next = cur + 1;
+        tx.execute(
+            "INSERT INTO kv_meta(key, value) VALUES('generation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    pub fn append_audit_in_tx(
+        tx: &Transaction<'_>,
+        agent: &str,
+        op: &str,
+        target: &str,
+        ok: bool,
+        code: Option<&str>,
+    ) -> Result<()> {
+        let prev_hash: Vec<u8> = tx
+            .query_row(
+                "SELECT curr_hash FROM audit_chain ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| AUDIT_GENESIS.to_vec());
+
+        let at = now_unix();
+        let ok_i = if ok { 1i64 } else { 0i64 };
+        let code_str = code.unwrap_or("");
+        let mut payload = Vec::with_capacity(128);
+        payload.extend_from_slice(&prev_hash);
+        payload
+            .extend_from_slice(format!("|{at}|{agent}|{op}|{target}|{ok_i}|{code_str}").as_bytes());
+        let curr_hex = sha256_hex(&payload);
+        let curr_bytes = hex::decode(curr_hex).unwrap_or_else(|_| vec![0u8; 32]);
+
+        tx.execute(
+            "INSERT INTO audit_chain(at, agent, op, target, ok, code, prev_hash, curr_hash)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![at, agent, op, target, ok_i, code, prev_hash, curr_bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<(bool, usize, Option<i64>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, agent, op, target, ok, code, prev_hash, curr_hash
+             FROM audit_chain ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Vec<u8>>(7)?,
+                r.get::<_, Vec<u8>>(8)?,
+            ))
+        })?;
+
+        let mut expected_prev = AUDIT_GENESIS.to_vec();
+        let mut count = 0usize;
+        for row in rows {
+            let (seq, at, agent, op, target, ok_i, code, prev_hash, curr_hash) = row?;
+            count += 1;
+            if prev_hash != expected_prev {
+                return Ok((false, count, Some(seq)));
+            }
+            let code_str = code.as_deref().unwrap_or("");
+            let mut payload = Vec::with_capacity(128);
+            payload.extend_from_slice(&prev_hash);
+            payload.extend_from_slice(
+                format!("|{at}|{agent}|{op}|{target}|{ok_i}|{code_str}").as_bytes(),
+            );
+            let recomputed = hex::decode(sha256_hex(&payload)).unwrap_or_default();
+            if recomputed != curr_hash {
+                return Ok((false, count, Some(seq)));
+            }
+            expected_prev = curr_hash;
+        }
+        Ok((true, count, None))
+    }
+
+    pub fn load_l0_blocks(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT slot, content FROM core_blocks ORDER BY slot ASC")?;
+        let mut map = BTreeMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn load_scope_counts(&self, now: i64) -> Result<BTreeMap<String, usize>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, COUNT(*) FROM claims
+             WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > ?1)
+             GROUP BY scope ORDER BY scope ASC",
+        )?;
+        let mut map = BTreeMap::new();
+        for row in stmt.query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })? {
+            let (s, c) = row?;
+            map.insert(s, c);
+        }
+        Ok(map)
+    }
+
+    pub fn queue_count(&self) -> Result<usize> {
+        let eps: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM episodes WHERE distilled = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let conflicts: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM edges e
+                 JOIN claims s ON s.id = e.src_id AND s.invalidated_at IS NULL
+                 JOIN claims d ON d.id = e.dst_id AND d.invalidated_at IS NULL
+                 WHERE e.rel = ?1",
+                params![EdgeRel::Contradicts.to_i64()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok((eps + conflicts) as usize)
+    }
+
+    pub fn get_claim_by_id(&self, id: &str) -> Result<Option<StoredClaim>> {
+        self.conn
+            .query_row(
+                "SELECT rowid, id, kind, scope, claim, tags_csv, token_est, confidence,
+                        valid_from, expires_at, invalidated_at, version, hit_count, last_hit_at,
+                        created_at, updated_at
+                 FROM claims WHERE id = ?1",
+                params![id],
+                row_to_claim,
+            )
+            .optional()
+            .map_err(MemoryError::from)
+    }
+
+    pub fn fetch_claims_by_rowids(&self, rowids: &[i64]) -> Result<Vec<StoredClaim>> {
+        if rowids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = rowids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT rowid, id, kind, scope, claim, tags_csv, token_est, confidence,
+                    valid_from, expires_at, invalidated_at, version, hit_count, last_hit_at,
+                    created_at, updated_at
+             FROM claims WHERE rowid IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(rowids.iter()), row_to_claim)?;
+        let mut out = Vec::with_capacity(rowids.len());
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Two-phase FTS5 lexical search: returns ONLY `(rowid, positive_bm25_score)` up to `limit`,
+    /// never touching claim bodies before fusion and token-budget packing.
+    pub fn fts_top_rowids(&self, query: &str, limit: usize) -> Result<Vec<(i64, f32)>> {
+        let Some(match_expr) = build_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, bm25(claims_fts) AS rank
+             FROM claims_fts
+             WHERE claims_fts MATCH ?1
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![match_expr, limit as i64], |r| {
+            let rowid: i64 = r.get(0)?;
+            let bm25: f64 = r.get(1)?;
+            // SQLite FTS5 bm25() is more negative for better matches; negate to positive score.
+            Ok((rowid, (-bm25).max(0.0) as f32))
+        })?;
+        let mut out = Vec::with_capacity(limit.min(100));
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_edges_for_ids(&self, ids: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT src_id, rel, dst_id FROM edges WHERE src_id IN ({placeholders})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (src, rel_i, dst) = row?;
+            let rel = EdgeRel::from_i64(rel_i);
+            out.entry(src)
+                .or_default()
+                .push(format!("{}:{dst}", rel.short_tag()));
+        }
+        Ok(out)
+    }
+
+    /// 1-hop graph neighbors (`depends_on` and `relates_to`) for active seed claim IDs.
+    pub fn load_1hop_neighbor_rowids(
+        &self,
+        seed_ids: &[String],
+        max_neighbors: usize,
+    ) -> Result<Vec<i64>> {
+        if seed_ids.is_empty() || max_neighbors == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = seed_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT DISTINCT c.rowid
+             FROM edges e
+             JOIN claims c ON c.id = e.dst_id
+             WHERE e.src_id IN ({placeholders})
+               AND e.rel IN (3, 4)
+               AND c.invalidated_at IS NULL
+             LIMIT {max_neighbors}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(seed_ids.iter()), |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn superseded_ids(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT e.dst_id
+             FROM edges e
+             JOIN claims s ON s.id = e.src_id
+             WHERE e.rel = 1 AND s.invalidated_at IS NULL",
+        )?;
+        let mut set = HashSet::new();
+        for r in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            set.insert(r?);
+        }
+        Ok(set)
+    }
+
+    pub fn insert_fts_row(
+        tx: &Transaction<'_>,
+        rowid: i64,
+        claim: &str,
+        scope: &str,
+        tags_csv: &str,
+    ) -> Result<()> {
+        let tokens = tokenize_for_fts(claim);
+        let scope_tok = tokenize_for_fts(scope);
+        let tags_tok = tokenize_for_fts(tags_csv);
+        tx.execute(
+            "INSERT INTO claims_fts(rowid, tokens, scope, tags_csv) VALUES(?1, ?2, ?3, ?4)",
+            params![rowid, tokens, scope_tok, tags_tok],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_fts_row(
+        tx: &Transaction<'_>,
+        rowid: i64,
+        old_claim: &str,
+        old_scope: &str,
+        old_tags_csv: &str,
+    ) -> Result<()> {
+        let tokens = tokenize_for_fts(old_claim);
+        let scope_tok = tokenize_for_fts(old_scope);
+        let tags_tok = tokenize_for_fts(old_tags_csv);
+        tx.execute(
+            "INSERT INTO claims_fts(claims_fts, rowid, tokens, scope, tags_csv)
+             VALUES('delete', ?1, ?2, ?3, ?4)",
+            params![rowid, tokens, scope_tok, tags_tok],
+        )?;
+        Ok(())
+    }
+
+    /// Nightly lifecycle maintenance:
+    /// 1) Soft-invalidate TTL-expired claims
+    /// 2) Soft-archive 90-day zero-hit orphan `fact` claims (`rule` & `decision` immune)
+    /// 3) Evict >30-day invalidated claims into `cold/archive-YYYY.db` and unload hot vectors/FTS
+    /// 4) WAL checkpoint + incremental vacuum
+    pub fn run_nightly_maintenance(&mut self, agent: &str) -> Result<MaintenanceReport> {
+        let now = now_unix();
+        let ninety_days_ago = now - 90 * 86_400;
+        let thirty_days_ago = now - 30 * 86_400;
+
+        let tx = self.conn.transaction()?;
+        let expired_marked = tx.execute(
+            "UPDATE claims SET invalidated_at = ?1, updated_at = ?1
+             WHERE invalidated_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
+            params![now],
+        )?;
+
+        let decayed_archived = tx.execute(
+            "UPDATE claims SET invalidated_at = ?1, updated_at = ?1
+             WHERE invalidated_at IS NULL
+               AND kind = ?2
+               AND hit_count = 0
+               AND updated_at < ?3
+               AND id NOT IN (SELECT dst_id FROM edges)",
+            params![now, ClaimKind::Fact.to_i64(), ninety_days_ago],
+        )?;
+
+        // Collect >30d invalidated claims for cold partition eviction
+        let mut cold_candidates = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, id, kind, scope, claim, tags_csv, token_est, confidence,
+                        valid_from, expires_at, invalidated_at, version, hit_count, last_hit_at,
+                        created_at, updated_at
+                 FROM claims
+                 WHERE invalidated_at IS NOT NULL AND invalidated_at < ?1",
+            )?;
+            for row in stmt.query_map(params![thirty_days_ago], row_to_claim)? {
+                cold_candidates.push(row?);
+            }
+        }
+
+        let mut cold_db_label = None;
+        let evicted_to_cold = cold_candidates.len();
+        if !cold_candidates.is_empty() && self.db_path.exists() {
+            let year = chrono::Utc::now().format("%Y").to_string();
+            let cold_path = self
+                .data_dir
+                .join("cold")
+                .join(format!("archive-{year}.db"));
+            let cold_conn = Connection::open(&cold_path)?;
+            init_cold_schema(&cold_conn)?;
+            let cold_tx = cold_conn.unchecked_transaction()?;
+            for c in &cold_candidates {
+                let tags_csv = c.tags.join(",");
+                cold_tx.execute(
+                    "INSERT OR REPLACE INTO cold_claims(
+                        id, kind, scope, claim, tags_csv, token_est, confidence,
+                        valid_from, expires_at, invalidated_at, version, hit_count,
+                        last_hit_at, created_at, updated_at, evicted_at
+                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    params![
+                        c.id,
+                        c.kind.to_i64(),
+                        c.scope,
+                        c.claim,
+                        tags_csv,
+                        c.token_est as i64,
+                        c.confidence,
+                        c.valid_from,
+                        c.expires_at,
+                        c.invalidated_at,
+                        c.version,
+                        c.hit_count,
+                        c.last_hit_at,
+                        c.created_at,
+                        c.updated_at,
+                        now
+                    ],
+                )?;
+                Self::delete_fts_row(&tx, c.rowid, &c.claim, &c.scope, &tags_csv)?;
+                tx.execute("DELETE FROM vectors WHERE claim_id = ?1", params![c.id])?;
+                tx.execute("DELETE FROM claims WHERE id = ?1", params![c.id])?;
+            }
+            cold_tx.commit()?;
+            cold_db_label = Some(cold_path.display().to_string());
+        }
+
+        if expired_marked > 0 || decayed_archived > 0 || evicted_to_cold > 0 {
+            Self::bump_generation(&tx)?;
+        }
+        Self::append_audit_in_tx(
+            &tx,
+            agent,
+            "nightly",
+            &format!("exp={expired_marked},dec={decayed_archived},cold={evicted_to_cold}"),
+            true,
+            None,
+        )?;
+        tx.commit()?;
+
+        let wal_truncated = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(200);")
+            .is_ok();
+
+        Ok(MaintenanceReport {
+            expired_marked,
+            decayed_archived,
+            evicted_to_cold,
+            cold_db: cold_db_label,
+            wal_truncated,
+        })
+    }
+
+    /// Search or restore a claim from `cold/archive-*.db` on demand (zero-delete invariant).
+    pub fn restore_from_cold(
+        &mut self,
+        claim_id: &str,
+        agent: &str,
+    ) -> Result<Option<StoredClaim>> {
+        let cold_dir = self.data_dir.join("cold");
+        if !cold_dir.exists() {
+            return Ok(None);
+        }
+        for entry in std::fs::read_dir(&cold_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("db") {
+                continue;
+            }
+            let cold_conn = Connection::open(&path)?;
+            let found: Option<StoredClaim> = cold_conn
+                .query_row(
+                    "SELECT 0, id, kind, scope, claim, tags_csv, token_est, confidence,
+                            valid_from, expires_at, invalidated_at, version, hit_count,
+                            last_hit_at, created_at, updated_at
+                     FROM cold_claims WHERE id = ?1",
+                    params![claim_id],
+                    row_to_claim,
+                )
+                .optional()?;
+            if let Some(mut c) = found {
+                let now = now_unix();
+                c.invalidated_at = None;
+                c.updated_at = now;
+                let tags_csv = c.tags.join(",");
+                let tx = self.conn.transaction()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO claims(
+                        id, kind, scope, claim, tags_csv, token_est, confidence,
+                        valid_from, expires_at, invalidated_at, version, hit_count,
+                        last_hit_at, created_at, updated_at
+                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?11,?12,?13,?14)",
+                    params![
+                        c.id,
+                        c.kind.to_i64(),
+                        c.scope,
+                        c.claim,
+                        tags_csv,
+                        c.token_est as i64,
+                        c.confidence,
+                        c.valid_from,
+                        c.expires_at,
+                        c.version,
+                        c.hit_count,
+                        c.last_hit_at,
+                        c.created_at,
+                        c.updated_at
+                    ],
+                )?;
+                let rowid = tx.last_insert_rowid();
+                c.rowid = rowid;
+                Self::insert_fts_row(&tx, rowid, &c.claim, &c.scope, &tags_csv)?;
+                Self::bump_generation(&tx)?;
+                Self::append_audit_in_tx(&tx, agent, "restore_cold", &c.id, true, None)?;
+                tx.commit()?;
+                let _ = cold_conn.execute("DELETE FROM cold_claims WHERE id = ?1", params![c.id]);
+                return Ok(Some(c));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_l0_in_tx(
+        tx: &Transaction<'_>,
+        slot: &str,
+        content: &str,
+        expected_v: Option<&str>,
+    ) -> Result<String> {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT version FROM core_blocks WHERE slot = ?1",
+                params![slot],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let (Some(actual), Some(exp)) = (&existing, expected_v) {
+            if actual != exp {
+                return Err(MemoryError::VersionConflict {
+                    id: format!("l0:{slot}"),
+                    expected: exp.to_string(),
+                    actual: actual.clone(),
+                });
+            }
+        }
+        let ver = short_version(content);
+        let tok = estimate_tokens(content) as i64;
+        let now = now_unix();
+        tx.execute(
+            "INSERT INTO core_blocks(slot, content, token_est, version, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(slot) DO UPDATE SET
+               content = excluded.content,
+               token_est = excluded.token_est,
+               version = excluded.version,
+               updated_at = excluded.updated_at",
+            params![slot, content, tok, ver, now],
+        )?;
+        Ok(ver)
+    }
+}
+
+fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -32768;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA auto_vacuum = INCREMENTAL;",
+    )?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if ver == 0 {
+        conn.execute_batch(
+            "BEGIN EXCLUSIVE;
+             CREATE TABLE IF NOT EXISTS kv_meta (
+                 key   TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO kv_meta(key, value) VALUES('generation', '1');
+
+             CREATE TABLE IF NOT EXISTS core_blocks (
+                 slot       TEXT PRIMARY KEY,
+                 content    TEXT NOT NULL,
+                 token_est  INTEGER NOT NULL,
+                 version    TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS claims (
+                 id             TEXT PRIMARY KEY,
+                 kind           INTEGER NOT NULL,
+                 scope          TEXT NOT NULL,
+                 claim          TEXT NOT NULL,
+                 tags_csv       TEXT NOT NULL DEFAULT '',
+                 token_est      INTEGER NOT NULL,
+                 confidence     REAL NOT NULL DEFAULT 1.0,
+                 valid_from     INTEGER NOT NULL,
+                 expires_at     INTEGER,
+                 invalidated_at INTEGER,
+                 version        TEXT NOT NULL,
+                 hit_count      INTEGER NOT NULL DEFAULT 0,
+                 last_hit_at    INTEGER,
+                 episode_id     TEXT,
+                 created_at     INTEGER NOT NULL,
+                 updated_at     INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_claims_active_scope
+                 ON claims(scope, kind, updated_at DESC) WHERE invalidated_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_claims_inval
+                 ON claims(invalidated_at) WHERE invalidated_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_claims_expires
+                 ON claims(expires_at) WHERE expires_at IS NOT NULL;
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS claims_fts USING fts5(
+                 tokens, scope, tags_csv,
+                 content='',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+
+             CREATE TABLE IF NOT EXISTS vectors (
+                 claim_id TEXT PRIMARY KEY REFERENCES claims(id) ON DELETE CASCADE,
+                 model_fp TEXT NOT NULL,
+                 dim      INTEGER NOT NULL,
+                 vec_f16  BLOB NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS edges (
+                 src_id     TEXT NOT NULL,
+                 rel        INTEGER NOT NULL,
+                 dst_id     TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (src_id, rel, dst_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id, rel);
+
+             CREATE TABLE IF NOT EXISTS episodes (
+                 id          TEXT PRIMARY KEY,
+                 agent       TEXT NOT NULL,
+                 raw_context TEXT NOT NULL,
+                 distilled   INTEGER NOT NULL DEFAULT 0,
+                 created_at  INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS archive_batches (
+                 batch_id      TEXT PRIMARY KEY,
+                 state         TEXT NOT NULL,
+                 manifest_json TEXT NOT NULL,
+                 created_at    INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS audit_chain (
+                 seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at        INTEGER NOT NULL,
+                 agent     TEXT NOT NULL,
+                 op        TEXT NOT NULL,
+                 target    TEXT NOT NULL,
+                 ok        INTEGER NOT NULL,
+                 code      TEXT,
+                 prev_hash BLOB NOT NULL,
+                 curr_hash BLOB NOT NULL
+             );
+
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
+fn init_cold_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE IF NOT EXISTS cold_claims (
+             id             TEXT PRIMARY KEY,
+             kind           INTEGER NOT NULL,
+             scope          TEXT NOT NULL,
+             claim          TEXT NOT NULL,
+             tags_csv       TEXT NOT NULL DEFAULT '',
+             token_est      INTEGER NOT NULL,
+             confidence     REAL NOT NULL,
+             valid_from     INTEGER NOT NULL,
+             expires_at     INTEGER,
+             invalidated_at INTEGER,
+             version        TEXT NOT NULL,
+             hit_count      INTEGER NOT NULL,
+             last_hit_at    INTEGER,
+             created_at     INTEGER NOT NULL,
+             updated_at     INTEGER NOT NULL,
+             evicted_at     INTEGER NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+fn row_to_claim(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredClaim> {
+    let tags_csv: String = r.get(5)?;
+    let tags = tags_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    Ok(StoredClaim {
+        rowid: r.get(0)?,
+        id: r.get(1)?,
+        kind: ClaimKind::from_i64(r.get(2)?),
+        scope: r.get(3)?,
+        claim: r.get(4)?,
+        tags,
+        token_est: r.get::<_, i64>(6)? as u32,
+        confidence: r.get::<_, f64>(7)? as f32,
+        valid_from: r.get(8)?,
+        expires_at: r.get(9)?,
+        invalidated_at: r.get(10)?,
+        version: r.get(11)?,
+        hit_count: r.get(12)?,
+        last_hit_at: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
+    })
+}

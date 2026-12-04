@@ -1,0 +1,72 @@
+[package]
+name = "memory"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["stone1524"]
+license = "MIT"
+description = "Zero-prose, ultra-fast Rust memory kernel for AI agents: single-file SQLite bi-temporal claim graph, local INT8 ONNX hybrid RAG (<3ms), warm IPC daemon, and 4 compact MCP/HTTP/OpenAPI/CLI primitives."
+repository = "https://github.com/stone1524/memory"
+homepage = "https://github.com/stone1524/memory"
+keywords = ["mcp", "ai-agents", "memory", "sqlite", "rag"]
+categories = ["command-line-utilities", "database", "development-tools"]
+
+[[bin]]
+name = "memory"
+path = "src/main.rs"
+
+[features]
+default = ["semantic"]
+semantic = ["dep:fastembed"]
+
+[dependencies]
+# CLI & Serialization
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "0.8"
+
+# Async & Networking (pure rustls, zero OpenSSL)
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "io-util", "io-std", "net", "sync", "time", "signal", "process"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+interprocess = { version = "2.2", features = ["tokio"] }
+
+# Embedded Storage, FTS5 & Multilingual Tokenization
+rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }
+jieba-rs = { version = "0.7", default-features = false, features = ["default-dict"] }
+unicode-normalization = "0.1"
+half = "2.4"
+
+# Local ONNX Semantic Embeddings (optional feature enabled by default)
+fastembed = { version = "4", optional = true }
+
+# Security, Hashing, Compression, E2E Encrypted Snapshots & Self-Update Verification
+sha2 = "0.10"
+hex = "0.4"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+zstd = "0.13"
+ed25519-dalek = { version = "2.1", features = ["std"] }
+base64 = "0.22"
+
+# Utilities & Platform Paths
+anyhow = "1.0"
+thiserror = "2.0"
+directories = "6.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.15"
+criterion = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
