@@ -8,10 +8,7 @@
 //!    (`>=240` chars) so trivial chats never spam L2 `episodes` and huge logs never OOM.
 //! 4) `SessionStart` context strictly capped at `<=280` estimated tokens.
 
-use crate::core::{
-    BUILD_ID, BootReq, BootResp, ClaimKind, CommitOp, CommitReq, RecallReq, RecallResp,
-    estimate_tokens,
-};
+use crate::core::{BUILD_ID, BootResp, CommitOp, CommitReq, RecallResp, estimate_tokens};
 use crate::ipc::{IpcRequest, send_or_spawn};
 use crate::scope::detect_git_scope;
 use serde_json::{Value, json};
@@ -275,7 +272,68 @@ pub fn extract_transcript_delta(transcript_path: &Path, start_offset: u64) -> (S
     (capped, file_len)
 }
 
+fn extract_user_request_inner(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            return after[..end].trim().to_string();
+        }
+    }
+    // Strip noisy system metadata wrappers if tags aren't neatly paired
+    let mut s = raw.to_string();
+    for tag in [
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
+        "CONTEXT_SUMMARY",
+        "SYSTEM_MESSAGE",
+    ] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(a) = s.find(&open) {
+            if let Some(b_rel) = s[a..].find(&close) {
+                let end = a + b_rel + close.len();
+                s.replace_range(a..end, "");
+            } else {
+                s.truncate(a);
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
 fn extract_snippet_from_jsonl_record(v: &Value) -> Option<String> {
+    // 0. Antigravity structured transcript.jsonl records:
+    //    Only keep high-signal USER_INPUT (inner <USER_REQUEST>) and PLANNER_RESPONSE (final prose);
+    //    strictly skip GENERIC tool output dumps & SYSTEM_MESSAGE blocks (~80% noise reduction).
+    if let Some(ag_type) = v.get("type").and_then(|t| t.as_str()) {
+        match ag_type {
+            "GENERIC" | "SYSTEM_MESSAGE" | "TOOL_RESULT" | "TOOL_CALL" | "TASK_BOUNDARY" => {
+                return None;
+            }
+            "USER_INPUT" => {
+                if let Some(content) = v.get("content") {
+                    let raw = flatten_content_value(content);
+                    let clean = extract_user_request_inner(&raw);
+                    if clean.chars().count() >= 6 && !clean.starts_with("/compact") {
+                        return Some(format!("[user] {}", truncate_chars(&clean, 480)));
+                    }
+                }
+                return None;
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(content) = v.get("content") {
+                    let text = flatten_content_value(content);
+                    if text.chars().count() >= 12 {
+                        return Some(format!("[assistant] {}", truncate_chars(&text, 480)));
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+
     // 1. Claude Code / OpenAI-style `{"type":"user"|"assistant","message":{"content":...}}`
     if let Some(msg) = v.get("message") {
         let role = msg
@@ -291,7 +349,7 @@ fn extract_snippet_from_jsonl_record(v: &Value) -> Option<String> {
         }
     }
 
-    // 2. Antigravity / generic transcript entries (`role`/`type` + `text`/`content`/`userInput`/`response`)
+    // 2. Generic transcript entries (`role`/`type` + `text`/`content`/`userInput`/`response`)
     let role = v
         .get("role")
         .or_else(|| v.get("type"))
@@ -299,7 +357,10 @@ fn extract_snippet_from_jsonl_record(v: &Value) -> Option<String> {
         .and_then(|r| r.as_str())
         .unwrap_or("");
     let role_low = role.to_ascii_lowercase();
-    if role_low.contains("tool_result") || role_low.contains("system") {
+    if role_low.contains("tool_result")
+        || role_low.contains("system")
+        || role_low == "generic"
+    {
         return None;
     }
 
@@ -452,51 +513,29 @@ async fn handle_hook_inner(
 
     match event_norm.as_str() {
         "session-start" => {
-            let boot_req = IpcRequest {
-                build_id: BUILD_ID.to_string(),
-                agent: agent_label.clone(),
-                method: "mem_boot".into(),
-                params: serde_json::to_value(BootReq {
-                    etag: None,
-                    scope: auto_scope.clone(),
-                })
-                .unwrap_or_default(),
-                cwd: cwd_str.clone(),
-            };
-            let boot_resp = send_or_spawn(data_dir, boot_req, semantic, model, http_port).await?;
-            let boot: BootResp = serde_json::from_value(boot_resp.data.unwrap_or_default())
-                .unwrap_or(BootResp {
-                    u: 1,
-                    e: String::new(),
-                    uc: None,
-                    l0: None,
-                    scopes: None,
-                    q: None,
-                });
-
-            let recall_req = IpcRequest {
+            // Fused single-IPC boot + top rules/pitfalls/decisions fast path (~2x faster than 2 round-trips)
+            let fused_req = IpcRequest {
                 build_id: BUILD_ID.to_string(),
                 agent: agent_label,
-                method: "mem_recall".into(),
-                params: serde_json::to_value(RecallReq {
-                    q: None,
-                    scope: auto_scope.clone(),
-                    kinds: Some(vec![
-                        ClaimKind::Rule,
-                        ClaimKind::Pitfall,
-                        ClaimKind::Decision,
-                    ]),
-                    budget: Some(220),
-                    hop: Some(0),
-                    ..Default::default()
-                })
-                .unwrap_or_default(),
+                method: "__boot_context".into(),
+                params: json!({
+                    "scope": auto_scope,
+                    "budget": 220
+                }),
                 cwd: cwd_str,
             };
-            let recall_resp =
-                send_or_spawn(data_dir, recall_req, semantic, model, http_port).await?;
-            let recall: RecallResp = serde_json::from_value(recall_resp.data.unwrap_or_default())
-                .unwrap_or(RecallResp {
+            let fused_resp = send_or_spawn(data_dir, fused_req, semantic, model, http_port).await?;
+            let data = fused_resp.data.unwrap_or_default();
+            let boot: BootResp = serde_json::from_value(data["boot"].clone()).unwrap_or(BootResp {
+                u: 1,
+                e: String::new(),
+                uc: None,
+                l0: None,
+                scopes: None,
+                q: None,
+            });
+            let recall: RecallResp =
+                serde_json::from_value(data["recall"].clone()).unwrap_or(RecallResp {
                     u: 1,
                     tk: 0,
                     h: Vec::new(),

@@ -15,16 +15,20 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
+    response::Html,
     routing::{get, post},
 };
 use rand::RngCore;
 use schemars::schema_for;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, Notify};
+
+const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
 struct HttpState {
@@ -77,12 +81,15 @@ pub async fn serve_http(
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/ui", get(ui_console))
         .route("/openapi.json", get(openapi_spec))
         .route("/mcp", post(mcp_http))
         .route("/v1/boot", post(rest_boot))
         .route("/v1/recall", post(rest_recall))
         .route("/v1/commit", post(rest_commit))
         .route("/v1/ops", post(rest_ops))
+        .route("/v1/graph", get(rest_graph))
+        .route("/v1/resolve", post(rest_resolve))
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -126,6 +133,124 @@ fn extract_agent(headers: &HeaderMap) -> String {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "name": "memory", "version": VERSION, "build_id": BUILD_ID }))
+}
+
+/// Serve the zero-dependency embedded local Web Console (`GET /ui`).
+pub fn embedded_ui_html() -> &'static str {
+    EMBEDDED_UI_HTML
+}
+
+async fn ui_console() -> Html<&'static str> {
+    Html(EMBEDDED_UI_HTML)
+}
+
+async fn rest_graph(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&headers, &state.token)?;
+    state.last_active.store(now_unix(), Ordering::Relaxed);
+    let guard = state.engine.lock().await;
+    let nodes: Vec<Value> = {
+        let mut stmt = match guard.store.conn.prepare(
+            "SELECT id, kind, scope, claim FROM claims
+             WHERE invalidated_at IS NULL
+             ORDER BY updated_at DESC LIMIT 80",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"isError": true, "m": e.to_string()})),
+                ));
+            }
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                let k = crate::core::ClaimKind::from_i64(r.get::<_, i64>(1)?);
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "kind": k.as_str(),
+                    "scope": r.get::<_, String>(2)?,
+                    "claim": r.get::<_, String>(3)?
+                }))
+            })
+            .ok();
+        rows.map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    let edges: Vec<Value> = {
+        let mut stmt = match guard
+            .store
+            .conn
+            .prepare("SELECT src_id, rel, dst_id FROM edges ORDER BY created_at DESC LIMIT 200")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"isError": true, "m": e.to_string()})),
+                ));
+            }
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                let rel = crate::core::EdgeRel::from_i64(r.get::<_, i64>(1)?);
+                Ok(json!({
+                    "src": r.get::<_, String>(0)?,
+                    "rel": rel.as_str(),
+                    "dst": r.get::<_, String>(2)?
+                }))
+            })
+            .ok();
+        rows.map(|it| it.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    Ok(Json(json!({ "nodes": nodes, "edges": edges })))
+}
+
+async fn rest_resolve(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&headers, &state.token)?;
+    state.last_active.store(now_unix(), Ordering::Relaxed);
+    let agent = extract_agent(&headers);
+    let a_id = body["a_id"].as_str().unwrap_or("").trim().to_string();
+    let b_id = body["b_id"].as_str().unwrap_or("").trim().to_string();
+    let action = body["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    if a_id.is_empty() || b_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"isError": true, "m": "a_id and b_id are required"})),
+        ));
+    }
+    let verdict = match action.as_str() {
+        "supersede_a" => crate::southbound::PairVerdict::SupersedeA,
+        "supersede_b" => crate::southbound::PairVerdict::SupersedeB,
+        "contradict" => crate::southbound::PairVerdict::Contradict,
+        "coexist" => crate::southbound::PairVerdict::Coexist,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"isError": true, "m": "action must be supersede_a|supersede_b|contradict|coexist"})),
+            ));
+        }
+    };
+    let mut verdicts = HashMap::new();
+    verdicts.insert(0usize, verdict);
+    let mut guard = state.engine.lock().await;
+    match crate::southbound::apply_pair_adjudications(&mut guard, &[(a_id, b_id)], &verdicts, &agent)
+    {
+        Ok(res) => {
+            if let Ok(mut snap) = state.boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(Json(res))
+        }
+        Err(e) => Err((StatusCode::BAD_REQUEST, Json(e.to_wire_json()))),
+    }
 }
 
 async fn openapi_spec(State(state): State<HttpState>) -> Json<Value> {

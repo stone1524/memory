@@ -76,7 +76,7 @@ impl MemoryEngine {
         }
     }
 
-    fn refresh_etag(&mut self) -> Result<()> {
+    pub fn refresh_etag(&mut self) -> Result<()> {
         self.generation = self.store.generation()?;
         self.boot_etag = compute_boot_etag(&self.store, self.generation)?;
         Ok(())
@@ -104,7 +104,7 @@ impl MemoryEngine {
 
     /// Backfill missing active claim vectors (`rebuild_all = false`) or recompute all active
     /// claim vectors (`rebuild_all = true`) using batched ONNX inference.
-    fn reindex_vectors(&mut self, rebuild_all: bool) -> Result<serde_json::Value> {
+    pub fn reindex_vectors(&mut self, rebuild_all: bool) -> Result<serde_json::Value> {
         let model_fp = self.embedder.model_fingerprint().to_string();
         let dim = self.embedder.dim();
         if !self.embedder.is_semantic() || dim == 0 {
@@ -245,16 +245,28 @@ impl MemoryEngine {
         let (scope_filter, strict_scope) =
             parse_scope_filter(req.scope.as_deref(), req.strict_scope.unwrap_or(false));
 
-        // Direct ID lookup fast path
+        let want_explain = req.explain.unwrap_or(false);
+        let mut cold_ids: HashSet<String> = HashSet::new();
+
+        // Direct ID lookup fast path (federates to cold archives when `hist = true`)
         if let Some(ref ids) = req.ids {
             if !ids.is_empty() {
                 let mut claims = Vec::new();
+                let mut missing = Vec::new();
                 for id in ids {
                     if let Some(c) = self.store.get_claim_by_id(id)? {
                         claims.push(c);
+                    } else if hist {
+                        missing.push(id.clone());
                     }
                 }
-                return self.pack_hits(claims, None, budget, hist, now);
+                if hist && !missing.is_empty() {
+                    for c in self.store.search_cold_archives(None, Some(&missing), missing.len())? {
+                        cold_ids.insert(c.id.clone());
+                        claims.push(c);
+                    }
+                }
+                return self.pack_hits(claims, None, None, &cold_ids, budget, hist, now);
             }
         }
 
@@ -278,7 +290,16 @@ impl MemoryEngine {
                     .filter_map(|r| r.ok())
                     .collect()
             };
-            let raw_claims = self.store.fetch_claims_by_rowids(&rowids)?;
+            let mut raw_claims = self.store.fetch_claims_by_rowids(&rowids)?;
+            if hist {
+                let existing_ids: HashSet<String> = raw_claims.iter().map(|c| c.id.clone()).collect();
+                for c in self.store.search_cold_archives(None, None, 50)? {
+                    if !existing_ids.contains(&c.id) {
+                        cold_ids.insert(c.id.clone());
+                        raw_claims.push(c);
+                    }
+                }
+            }
             let mut filtered = filter_claims(
                 raw_claims,
                 &req,
@@ -306,11 +327,11 @@ impl MemoryEngine {
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                 });
             }
-            return self.pack_hits(filtered, None, budget, hist, now);
+            return self.pack_hits(filtered, None, None, &cold_ids, budget, hist, now);
         }
 
-        // Phase 1: Two-channel rank retrieval WITHOUT fetching claim bodies
-        let lex_hits = self.store.fts_top_rowids(query_text, 100)?;
+        // Phase 1: Two-channel weighted rank retrieval WITHOUT fetching claim bodies
+        let lex_hits = self.store.fts_top_rowids_weighted(query_text, 100)?;
         let sem_hits = if self.embedder.is_semantic() && !self.pool.is_empty() {
             let qvec_opt = match precomputed_qvec {
                 Some(v) if !v.is_empty() => Some(v),
@@ -330,21 +351,30 @@ impl MemoryEngine {
             Vec::new()
         };
 
+        let is_e5 = self.embedder.model_fingerprint().contains("e5");
         let mut lex_rank: HashMap<i64, usize> = HashMap::with_capacity(lex_hits.len());
-        for (rank, (rowid, _)) in lex_hits.iter().enumerate() {
-            lex_rank.insert(*rowid, rank + 1);
-        }
-
+        let mut sem_info: HashMap<i64, (usize, f32)> = HashMap::with_capacity(sem_hits.len());
         let mut rrf_scores: HashMap<i64, f32> = HashMap::with_capacity(128);
-        for (rank, (rowid, _)) in lex_hits.iter().enumerate() {
-            *rrf_scores.entry(*rowid).or_default() += 1.0 / (RRF_K + (rank + 1) as f32);
+
+        for (rank, (rowid, _bm25, is_primary)) in lex_hits.iter().enumerate() {
+            lex_rank.insert(*rowid, rank + 1);
+            let weight = if *is_primary { 1.0 } else { 0.45 };
+            *rrf_scores.entry(*rowid).or_default() += weight / (RRF_K + (rank + 1) as f32);
         }
         for (rank, (rowid, _id, cos)) in sem_hits.iter().enumerate() {
             // Semantic-only hits must pass cosine floor to prevent centroid noise.
             if !lex_rank.contains_key(rowid) && *cos < SEMANTIC_ONLY_FLOOR {
                 continue;
             }
-            *rrf_scores.entry(*rowid).or_default() += 1.0 / (RRF_K + (rank + 1) as f32);
+            sem_info.insert(*rowid, (rank + 1, *cos));
+            // Calibrate narrow-cone E5 cosine magnitude so high-margin semantic hits decisively win
+            let cos_norm = if is_e5 {
+                ((*cos - 0.78) / 0.22).clamp(0.0, 1.0)
+            } else {
+                cos.clamp(0.0, 1.0)
+            };
+            let sem_weight = 0.80 + 0.40 * cos_norm;
+            *rrf_scores.entry(*rowid).or_default() += sem_weight / (RRF_K + (rank + 1) as f32);
         }
 
         // Sort candidate rowids by raw RRF and cap to Top-120 before single IN(...) body fetch
@@ -356,7 +386,17 @@ impl MemoryEngine {
         let fetch_ids: Vec<i64> = ranked_rowids.iter().map(|(r, _)| *r).collect();
         let score_map: HashMap<i64, f32> = ranked_rowids.into_iter().collect();
 
-        let raw_claims = self.store.fetch_claims_by_rowids(&fetch_ids)?;
+        let mut raw_claims = self.store.fetch_claims_by_rowids(&fetch_ids)?;
+        if hist {
+            let existing_ids: HashSet<String> = raw_claims.iter().map(|c| c.id.clone()).collect();
+            for c in self.store.search_cold_archives(Some(query_text), None, 30)? {
+                if !existing_ids.contains(&c.id) {
+                    cold_ids.insert(c.id.clone());
+                    raw_claims.push(c);
+                }
+            }
+        }
+
         let mut filtered = filter_claims(
             raw_claims,
             &req,
@@ -367,10 +407,24 @@ impl MemoryEngine {
             now,
         );
 
-        // Apply kind priority, Dual-Tier scope affinity, path:<glob> boost & ACT-R hit/decay multiplier
+        let exact_tokens = extract_exact_code_tokens(query_text);
+        let q_low = query_text.to_lowercase();
+
+        // Apply kind priority, Dual-Tier scope affinity, exact-token bonus, path:<glob> & ACT-R utility
         let mut final_scores: HashMap<String, f32> = HashMap::with_capacity(filtered.len());
+        let mut explains: HashMap<String, crate::core::RecallExplain> = if want_explain {
+            HashMap::with_capacity(filtered.len())
+        } else {
+            HashMap::new()
+        };
+
         for c in &filtered {
-            let base = score_map.get(&c.rowid).copied().unwrap_or(0.0);
+            let is_cold = cold_ids.contains(&c.id);
+            let base = if is_cold {
+                0.012
+            } else {
+                score_map.get(&c.rowid).copied().unwrap_or(0.0)
+            };
             let age_days = ((now - c.updated_at).max(0) as f32) / 86_400.0;
             let pending_extra = self
                 .pending_hits
@@ -396,14 +450,46 @@ impl MemoryEngine {
                 1.0
             };
             let path_boost = path_tag_boost(&c.tags, query_text, req.files.as_deref());
+            let claim_low = c.claim.to_lowercase();
+            let ident_boost = if (!q_low.is_empty() && q_low.chars().count() >= 4 && claim_low.contains(&q_low))
+                || exact_tokens.iter().any(|t| claim_low.contains(t.as_str()))
+            {
+                1.20
+            } else {
+                1.0
+            };
+            let kind_boost = c.kind.retrieval_boost();
             let sc = base
-                * c.kind.retrieval_boost()
+                * kind_boost
                 * tier_boost
                 * path_boost
+                * ident_boost
                 * hit_boost
                 * decay
                 * c.confidence.clamp(0.2, 1.0);
             final_scores.insert(c.id.clone(), sc);
+
+            if want_explain {
+                let (sr, cos) = sem_info
+                    .get(&c.rowid)
+                    .map(|(r, cs)| (Some(*r), Some((*cs * 1000.0).round() / 1000.0)))
+                    .unwrap_or((None, None));
+                explains.insert(
+                    c.id.clone(),
+                    crate::core::RecallExplain {
+                        lex_rank: lex_rank.get(&c.rowid).copied(),
+                        sem_rank: sr,
+                        cos,
+                        ident_boost,
+                        tier_boost,
+                        path_boost,
+                        hit_boost: (hit_boost * 1000.0).round() / 1000.0,
+                        decay: (decay * 1000.0).round() / 1000.0,
+                        kind_boost,
+                        cold: if is_cold { Some(true) } else { None },
+                    },
+                );
+            }
         }
 
         filtered.sort_unstable_by(|a, b| {
@@ -436,13 +522,17 @@ impl MemoryEngine {
             }
         }
 
-        self.pack_hits(filtered, Some(&final_scores), budget, hist, now)
+        let explain_ref = if want_explain { Some(&explains) } else { None };
+        self.pack_hits(filtered, Some(&final_scores), explain_ref, &cold_ids, budget, hist, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pack_hits(
         &mut self,
         candidates: Vec<StoredClaim>,
         scores: Option<&HashMap<String, f32>>,
+        explains: Option<&HashMap<String, crate::core::RecallExplain>>,
+        cold_ids: &HashSet<String>,
         budget: u32,
         hist: bool,
         now: i64,
@@ -467,9 +557,11 @@ impl MemoryEngine {
         // Accumulate ACT-R hit_count in memory (flushed in one transaction periodically & on shutdown)
         // so hot-path recall stays 100% read-only with zero SQLite write amplification.
         for id in &ids {
-            let entry = self.pending_hits.entry(id.clone()).or_insert((0, now));
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry.1.max(now);
+            if !cold_ids.contains(id) {
+                let entry = self.pending_hits.entry(id.clone()).or_insert((0, now));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.max(now);
+            }
         }
 
         let hits = packed
@@ -479,6 +571,8 @@ impl MemoryEngine {
                     .and_then(|m| m.get(&c.id).copied())
                     .map(|v| (v * 10_000.0).round() / 10_000.0);
                 let rel = edges_map.remove(&c.id).unwrap_or_default();
+                let is_cold = cold_ids.contains(&c.id);
+                let ex = explains.and_then(|m| m.get(&c.id).cloned());
                 RecallHit {
                     i: c.id,
                     v: c.version,
@@ -490,6 +584,8 @@ impl MemoryEngine {
                     rel,
                     sc,
                     inv: if hist { c.invalidated_at } else { None },
+                    cold: if is_cold { Some(true) } else { None },
+                    ex,
                 }
             })
             .collect();
@@ -1194,6 +1290,7 @@ impl MemoryEngine {
                     "edges": edges,
                     "vecs_loaded": self.pool.len(),
                     "model": self.embedder.model_fingerprint(),
+                    "simd": crate::search::simd_backend_name(),
                     "db_bytes": db_bytes,
                     "queue": self.store.queue_count()?,
                 })
@@ -1286,6 +1383,7 @@ impl MemoryEngine {
             }
         };
 
+        let mut explicit_count = 0usize;
         // 1. Explicit active Contradicts edges
         for (src, dst) in self.store.load_active_contradiction_pairs(limit)? {
             let key = canon(&src, &dst);
@@ -1296,6 +1394,7 @@ impl MemoryEngine {
                 self.store.get_claim_by_id(&src)?,
                 self.store.get_claim_by_id(&dst)?,
             ) {
+                explicit_count += 1;
                 items.push(serde_json::json!({
                     "explicit": true,
                     "scope": a.scope,
@@ -1312,13 +1411,21 @@ impl MemoryEngine {
             }
         }
 
-        // 2. Unlinked same-scope active vector near-conflict pairs (0.86 <= cos < 0.985)
+        // 2. Unlinked same-scope active vector near-conflict pairs
+        // Calibrate floor for narrow-cone multilingual-e5 models (0.90) vs generic models (0.86),
+        // and exempt sibling sections of the same imported Markdown report (`[doc :: sec1]` vs `[doc :: sec2]`).
+        let near_floor = if self.embedder.model_fingerprint().contains("e5") {
+            0.90
+        } else {
+            WARN_COS_THRESHOLD
+        };
         let remaining = limit.saturating_sub(items.len());
+        let mut near_count = 0usize;
         if remaining > 0 {
             let near_pairs = self.pool.find_near_conflict_pairs(
-                WARN_COS_THRESHOLD,
+                near_floor,
                 DEDUP_COS_THRESHOLD,
-                remaining * 2,
+                remaining * 4,
             );
             for (aid, bid, scope, cos) in near_pairs {
                 if items.len() >= limit {
@@ -1338,6 +1445,13 @@ impl MemoryEngine {
                     if a.invalidated_at.is_some() || b.invalidated_at.is_some() {
                         continue;
                     }
+                    if a.kind == ClaimKind::Fact
+                        && b.kind == ClaimKind::Fact
+                        && are_sibling_doc_sections(&a.claim, &b.claim)
+                    {
+                        continue;
+                    }
+                    near_count += 1;
                     items.push(serde_json::json!({
                         "explicit": false,
                         "scope": scope,
@@ -1357,8 +1471,46 @@ impl MemoryEngine {
 
         Ok(serde_json::json!({
             "count": items.len(),
+            "explicit_count": explicit_count,
+            "near_count": near_count,
             "conflicts": items
         }))
+    }
+}
+
+fn extract_exact_code_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .filter_map(|raw| {
+            let clean = raw
+                .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | ':'))
+                .to_lowercase();
+            let is_tech = clean.len() >= 4
+                && clean.is_ascii()
+                && (clean.contains(['_', '-', '.', '/', ':'])
+                    || clean.chars().any(|c| c.is_ascii_digit()));
+            if is_tech { Some(clean) } else { None }
+        })
+        .take(8)
+        .collect()
+}
+
+fn extract_doc_prefix(claim: &str) -> Option<&str> {
+    let trimmed = claim.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let (doc, _after) = rest.split_once("::")?;
+    let doc_clean = doc.trim();
+    if doc_clean.is_empty() {
+        None
+    } else {
+        Some(doc_clean)
+    }
+}
+
+fn are_sibling_doc_sections(a: &str, b: &str) -> bool {
+    match (extract_doc_prefix(a), extract_doc_prefix(b)) {
+        (Some(da), Some(db)) => da == db,
+        _ => false,
     }
 }
 

@@ -19,6 +19,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
@@ -41,6 +44,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          MEMORY_RELEASE_PUBKEY: ${{ vars.MEMORY_RELEASE_PUBKEY }}
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Stage artifact
@@ -69,6 +74,67 @@ jobs:
         working-directory: dist
         run: sha256sum memory-* > SHA256SUMS.txt
 
+      - name: Sign release binaries with Ed25519 (when signing key secret is configured)
+        if: ${{ secrets.MEMORY_RELEASE_SIGNING_KEY != '' }}
+        working-directory: dist
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.MEMORY_RELEASE_SIGNING_KEY }}
+        run: |
+          printf '%s\n' "$SIGNING_KEY_PEM" > /tmp/ed25519.pem
+          chmod 600 /tmp/ed25519.pem
+          for f in memory-*; do
+            case "$f" in *.sig) continue ;; esac
+            openssl pkeyutl -sign -inkey /tmp/ed25519.pem -rawin -in "$f" | base64 -w 0 > "${f}.sig"
+          done
+          rm -f /tmp/ed25519.pem
+
+      - name: Generate Homebrew Formula (memory.rb)
+        working-directory: dist
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          sha_of() { awk -v f="$1" '$2 == f {print $1}' SHA256SUMS.txt; }
+          MAC_ARM=$(sha_of "memory-aarch64-apple-darwin")
+          MAC_X64=$(sha_of "memory-x86_64-apple-darwin")
+          LIN_ARM=$(sha_of "memory-aarch64-unknown-linux-gnu")
+          LIN_X64=$(sha_of "memory-x86_64-unknown-linux-gnu")
+          sed 's/^          //' <<EOF > memory.rb
+          class Memory < Formula
+            desc "Zero-prose, single-binary Rust AI memory kernel (MCP + HTTP/OpenAPI + CLI)"
+            homepage "https://github.com/stone1524/memory"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/stone1524/memory/releases/download/${TAG}/memory-aarch64-apple-darwin"
+                sha256 "${MAC_ARM}"
+              else
+                url "https://github.com/stone1524/memory/releases/download/${TAG}/memory-x86_64-apple-darwin"
+                sha256 "${MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/stone1524/memory/releases/download/${TAG}/memory-aarch64-unknown-linux-gnu"
+                sha256 "${LIN_ARM}"
+              else
+                url "https://github.com/stone1524/memory/releases/download/${TAG}/memory-x86_64-unknown-linux-gnu"
+                sha256 "${LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install Dir["memory-*"].first => "memory"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/memory --version")
+            end
+          end
+          EOF
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -76,3 +142,20 @@ jobs:
           files: |
             dist/memory-*
             dist/SHA256SUMS.txt
+            dist/memory.rb
+
+  publish-npm:
+    needs: publish
+    if: ${{ secrets.NPM_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish @stone1524/memory wrapper to npm
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public

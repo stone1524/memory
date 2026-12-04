@@ -120,23 +120,128 @@ pub fn tokenize_for_fts(input: &str) -> String {
     deduped.join(" ")
 }
 
+fn is_query_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "的" | "了" | "是" | "在" | "和" | "与" | "或" | "吗" | "呢" | "吧" | "啊"
+            | "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into" | "are" | "was"
+    )
+}
+
+/// Split a user query into:
+/// 1) Primary high-precision FTS terms (jieba whole words + code/ASCII identifiers & parts)
+/// 2) Secondary CJK bigram fallback terms (preventing 2-char noise bigrams from diluting exact BM25)
+pub fn build_fts_queries(query: &str) -> (Option<String>, Option<String>) {
+    let normalized: String = query.nfkc().collect();
+    let mut primary: Vec<String> = Vec::with_capacity(24);
+    let mut bigrams: Vec<String> = Vec::with_capacity(24);
+    let mut cjk_buf = String::new();
+    let mut ascii_buf = String::new();
+
+    let flush_cjk = |buf: &mut String, prim: &mut Vec<String>, bg: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        for w in jieba().cut_for_search(buf, true) {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                prim.push(trimmed.to_string());
+            }
+        }
+        let chars: Vec<char> = buf.chars().collect();
+        if chars.len() >= 2 {
+            for win in chars.windows(2) {
+                let mut pair = String::with_capacity(8);
+                pair.push(win[0]);
+                pair.push(win[1]);
+                bg.push(pair);
+            }
+        }
+        buf.clear();
+    };
+
+    let flush_ascii = |buf: &mut String, prim: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let lower = buf.to_lowercase();
+        prim.push(lower.clone());
+        if lower.contains(['_', '-', '.', '/', ':']) {
+            for part in lower.split(|c: char| !c.is_alphanumeric()) {
+                if !part.is_empty() {
+                    prim.push(part.to_string());
+                }
+            }
+        }
+        let mut seg = String::new();
+        for ch in buf.chars() {
+            if ch.is_uppercase() && !seg.is_empty() {
+                prim.push(seg.to_lowercase());
+                seg.clear();
+            }
+            if ch.is_alphanumeric() {
+                seg.push(ch);
+            } else if !seg.is_empty() {
+                prim.push(seg.to_lowercase());
+                seg.clear();
+            }
+        }
+        if !seg.is_empty() {
+            prim.push(seg.to_lowercase());
+        }
+        buf.clear();
+    };
+
+    for ch in normalized.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut primary);
+            cjk_buf.push(ch);
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':') {
+            flush_cjk(&mut cjk_buf, &mut primary, &mut bigrams);
+            ascii_buf.push(ch);
+        } else {
+            flush_cjk(&mut cjk_buf, &mut primary, &mut bigrams);
+            flush_ascii(&mut ascii_buf, &mut primary);
+        }
+    }
+    flush_cjk(&mut cjk_buf, &mut primary, &mut bigrams);
+    flush_ascii(&mut ascii_buf, &mut primary);
+
+    let dedup_format = |items: Vec<String>, drop_stops: bool, limit: usize| -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut terms = Vec::new();
+        for raw in items {
+            let escaped = raw.replace('"', "");
+            if escaped.is_empty() {
+                continue;
+            }
+            if drop_stops && is_query_stopword(&escaped) {
+                continue;
+            }
+            if seen.insert(escaped.clone()) {
+                terms.push(format!("\"{escaped}\""));
+                if terms.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if terms.is_empty() {
+            None
+        } else {
+            Some(terms.join(" OR "))
+        }
+    };
+
+    let prim_expr = dedup_format(primary.clone(), true, 20)
+        .or_else(|| dedup_format(primary, false, 20));
+    let bg_expr = dedup_format(bigrams, true, 16);
+    (prim_expr, bg_expr)
+}
+
 /// Build a safe SQLite FTS5 MATCH expression (OR-joined quoted terms) from a user query.
 pub fn build_fts_query(query: &str) -> Option<String> {
-    let tok_str = tokenize_for_fts(query);
-    let terms: Vec<String> = tok_str
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .take(24)
-        .map(|t| {
-            let escaped = t.replace('"', "");
-            format!("\"{escaped}\"")
-        })
-        .collect();
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" OR "))
-    }
+    let (prim, bg) = build_fts_queries(query);
+    prim.or(bg)
 }
 
 #[derive(Debug, Clone)]
@@ -491,6 +596,48 @@ impl Store {
         let Some(match_expr) = build_fts_query(query) else {
             return Ok(Vec::new());
         };
+        self.fts_query_expr(&match_expr, limit)
+    }
+
+    /// Weighted two-channel FTS5 search: runs high-precision word/identifier query first,
+    /// then supplements with discounted CJK bigrams only when needed.
+    /// Returns `(rowid, bm25_score, is_primary)`.
+    pub fn fts_top_rowids_weighted(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, f32, bool)>> {
+        let (prim_expr, bg_expr) = build_fts_queries(query);
+        let mut out: Vec<(i64, f32, bool)> = Vec::with_capacity(limit.min(100));
+        let mut seen: HashSet<i64> = HashSet::new();
+
+        if let Some(ref expr) = prim_expr {
+            for (rowid, score) in self.fts_query_expr(expr, limit)? {
+                if seen.insert(rowid) {
+                    out.push((rowid, score, true));
+                }
+            }
+        }
+        // Only pull discounted bigram fallback when primary results are sparse
+        if out.len() < limit.min(30) {
+            if let Some(ref expr) = bg_expr {
+                let rem = limit.saturating_sub(out.len());
+                if rem > 0 {
+                    for (rowid, score) in self.fts_query_expr(expr, limit)? {
+                        if seen.insert(rowid) {
+                            out.push((rowid, score * 0.45, false));
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn fts_query_expr(&self, match_expr: &str, limit: usize) -> Result<Vec<(i64, f32)>> {
         let mut stmt = self.conn.prepare(
             "SELECT rowid, bm25(claims_fts) AS rank
              FROM claims_fts
@@ -728,6 +875,109 @@ impl Store {
             cold_db: cold_db_label,
             wal_truncated,
         })
+    }
+
+    /// Read-only federated search across `cold/archive-*.db` (invoked ONLY when `hist = true`;
+    /// zero overhead on the hot path).
+    pub fn search_cold_archives(
+        &self,
+        query: Option<&str>,
+        ids: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<StoredClaim>> {
+        let cold_dir = self.data_dir.join("cold");
+        if !cold_dir.exists() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut db_paths: Vec<PathBuf> = std::fs::read_dir(&cold_dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("db"))
+            .collect();
+        db_paths.sort();
+        db_paths.reverse(); // newest cold shards first
+
+        let id_set: Option<HashSet<&str>> = ids.map(|list| list.iter().map(String::as_str).collect());
+        let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
+        let q_terms: Vec<String> = q_clean
+            .map(|q| {
+                tokenize_for_fts(q)
+                    .split_whitespace()
+                    .filter(|t| !t.is_empty() && !is_query_stopword(t))
+                    .map(|s| s.to_lowercase())
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let q_low = q_clean.map(|q| q.to_lowercase());
+
+        let mut scored: Vec<(f32, StoredClaim)> = Vec::new();
+        for path in db_paths {
+            let Ok(cold_conn) = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                continue;
+            };
+            if let Some(ref wanted) = id_set {
+                for id in wanted {
+                    if let Ok(Some(c)) = cold_conn
+                        .query_row(
+                            "SELECT 0, id, kind, scope, claim, tags_csv, token_est, confidence,
+                                    valid_from, expires_at, invalidated_at, version, hit_count,
+                                    last_hit_at, created_at, updated_at
+                             FROM cold_claims WHERE id = ?1",
+                            params![id],
+                            row_to_claim,
+                        )
+                        .optional()
+                    {
+                        scored.push((1.0, c));
+                    }
+                }
+                continue;
+            }
+            let Ok(mut stmt) = cold_conn.prepare(
+                "SELECT 0, id, kind, scope, claim, tags_csv, token_est, confidence,
+                        valid_from, expires_at, invalidated_at, version, hit_count,
+                        last_hit_at, created_at, updated_at
+                 FROM cold_claims ORDER BY evicted_at DESC LIMIT 500",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], row_to_claim) else {
+                continue;
+            };
+            for c in rows.filter_map(|r| r.ok()) {
+                if q_terms.is_empty() && q_low.is_none() {
+                    scored.push((0.01, c));
+                } else {
+                    let hay = format!("{} {} {}", c.claim, c.scope, c.tags.join(" ")).to_lowercase();
+                    let mut hits = 0usize;
+                    for t in &q_terms {
+                        if hay.contains(t.as_str()) {
+                            hits += 1;
+                        }
+                    }
+                    let exact = q_low
+                        .as_deref()
+                        .map(|ql| hay.contains(ql))
+                        .unwrap_or(false);
+                    if hits > 0 || exact {
+                        let denom = q_terms.len().max(1) as f32;
+                        let s = (hits as f32 / denom) * 0.015 + if exact { 0.01 } else { 0.0 };
+                        scored.push((s, c));
+                    }
+                }
+            }
+        }
+        scored.sort_unstable_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+        scored.truncate(limit);
+        Ok(scored.into_iter().map(|(_, c)| c).collect())
     }
 
     /// Search or restore a claim from `cold/archive-*.db` on demand (zero-delete invariant).

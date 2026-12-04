@@ -75,6 +75,80 @@ impl LlmConfig {
         }
         Self::from_env().ok()
     }
+
+    /// Resolve LLM configuration with precedence: environment variables > `<data_dir>/config.toml`.
+    pub fn resolve(data_dir: &std::path::Path) -> Result<Self> {
+        let file_cfg = crate::config::load_config(data_dir);
+        let provider = std::env::var("MEMORY_LLM_PROVIDER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let p = file_cfg.llm.provider.trim();
+                if p.is_empty() { None } else { Some(p.to_string()) }
+            })
+            .unwrap_or_else(|| "openai".into())
+            .to_lowercase();
+        let base_url = std::env::var("MEMORY_LLM_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let u = file_cfg.llm.base_url.trim();
+                if u.is_empty() { None } else { Some(u.to_string()) }
+            })
+            .unwrap_or_else(|| match provider.as_str() {
+                "anthropic" => "https://api.anthropic.com/v1/messages".into(),
+                "gemini" => "https://generativelanguage.googleapis.com/v1beta".into(),
+                _ => "https://api.openai.com/v1/chat/completions".into(),
+            });
+        let api_key = std::env::var("MEMORY_LLM_API_KEY")
+            .or_else(|_| std::env::var("OPENAI_API_KEY"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let k = file_cfg.llm.api_key.trim();
+                if k.is_empty() { None } else { Some(k.to_string()) }
+            })
+            .unwrap_or_default();
+        let model = std::env::var("MEMORY_LLM_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let m = file_cfg.llm.model.trim();
+                if m.is_empty() { None } else { Some(m.to_string()) }
+            })
+            .unwrap_or_else(|| match provider.as_str() {
+                "anthropic" => "claude-3-5-haiku-latest".into(),
+                "gemini" => "gemini-2.5-flash".into(),
+                _ => "gpt-4o-mini".into(),
+            });
+        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost") {
+            return Err(MemoryError::InvalidArgs(
+                "MEMORY_LLM_API_KEY (or config.toml [llm].api_key) is required for non-local endpoints"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            provider,
+            base_url,
+            api_key,
+            model,
+        })
+    }
+
+    /// Non-erroring probe checking both environment variables and `<data_dir>/config.toml`.
+    pub fn from_env_or_config(data_dir: &std::path::Path) -> Option<Self> {
+        if let Some(env_cfg) = Self::from_env_optional() {
+            return Some(env_cfg);
+        }
+        let file_cfg = crate::config::load_config(data_dir);
+        let has_file = !file_cfg.llm.api_key.trim().is_empty()
+            || file_cfg.llm.base_url.contains("127.0.0.1")
+            || file_cfg.llm.base_url.contains("localhost");
+        if !has_file {
+            return None;
+        }
+        Self::resolve(data_dir).ok()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -665,4 +739,360 @@ pub async fn run_distill_batch_off_lock(
     }
 
     Ok((processed, claims_added))
+}
+
+const COMPACT_SYSTEM_PROMPT: &str = r#"You compress a verbose legacy markdown/prose note into 1 to 4 ultra-compact, zero-prose atomic AI memory claims.
+Rules:
+- Each claim MUST be <= 40 tokens, self-contained, and preserve exact numbers, paths, CLI flags, decisions, and rules.
+- Drop obsolete narrative fluff, filler tables, and redundant background.
+- Kinds: rule | decision | pitfall | workflow | fact.
+- Return ONLY a strict JSON array: [{"k":"decision","s":"<keep_scope>","c":"<atomic claim>","tags":["t1"]}].
+- If the input is purely obsolete noise with zero reusable value, return []."#;
+
+const PAIR_ADJUDICATE_SYSTEM_PROMPT: &str = r#"You adjudicate pairs of existing active AI memory claims to resolve duplicates, evolution, or conflicts.
+For each pair (a vs b), choose ONE action:
+- "supersede_a": b is newer/better and replaces a (a becomes superseded by b).
+- "supersede_b": a is newer/better and replaces b (b becomes superseded by a).
+- "contradict": unresolved genuine conflict requiring human review (mark contradicts edge).
+- "coexist": distinct complementary facts/sections that both stay active (mark relates_to edge so they stop alerting).
+Return ONLY a strict JSON array: [{"idx":0,"action":"supersede_a|supersede_b|contradict|coexist"}]."#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairVerdict {
+    SupersedeA,
+    SupersedeB,
+    Contradict,
+    Coexist,
+}
+
+/// Deterministic helper to apply compacted atomic claims replacing a verbose claim via `supersedes`
+/// (zero physical deletion: old claim stays recoverable via `memory restore`).
+pub fn apply_compaction_plan(
+    engine: &mut MemoryEngine,
+    old_id: &str,
+    default_scope: &str,
+    distilled: Vec<DistilledClaim>,
+    agent: &str,
+) -> Result<usize> {
+    if distilled.is_empty() {
+        return Ok(0);
+    }
+    let mut ops = Vec::with_capacity(distilled.len());
+    for (idx, mut d) in distilled.into_iter().enumerate() {
+        if d.s.trim().is_empty() {
+            d.s = default_scope.to_string();
+        }
+        ops.push(CommitOp::Add {
+            k: d.k,
+            s: d.s,
+            c: d.c,
+            tags: d.tags,
+            // First compacted atomic claim supersedes the verbose legacy parent
+            sup: if idx == 0 {
+                vec![old_id.to_string()]
+            } else {
+                Vec::new()
+            },
+            dep: Vec::new(),
+            rel: Vec::new(),
+            ttl_s: None,
+            conf: Some(0.95),
+        });
+    }
+    let count = ops.len();
+    engine.commit(CommitReq { ops }, agent)?;
+    Ok(count)
+}
+
+/// Batch-compress verbose legacy claims (`token_est >= min_tokens`) into `<40`-token atomic claims.
+pub async fn run_compact_claims(
+    engine: &mut MemoryEngine,
+    cfg: &LlmConfig,
+    min_tokens: u32,
+    limit: usize,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
+    let superseded = engine.store.superseded_ids()?;
+    let now = crate::core::now_unix();
+    let candidates: Vec<(String, String, String, u32, String)> = {
+        let mut stmt = engine.store.conn.prepare(
+            "SELECT id, scope, claim, token_est, kind FROM claims
+             WHERE invalidated_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?1)
+               AND token_est >= ?2
+             ORDER BY token_est DESC
+             LIMIT ?3",
+        )?;
+        stmt.query_map(
+            params![now, min_tokens as i64, (limit * 2) as i64],
+            |r| {
+                let kind_i: i64 = r.get(4)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u32,
+                    ClaimKind::from_i64(kind_i).as_str().to_string(),
+                ))
+            },
+        )?
+        .filter_map(|r| r.ok())
+        .filter(|(id, ..)| !superseded.contains(id))
+        .take(limit)
+        .collect()
+    };
+
+    if dry_run {
+        let preview: Vec<serde_json::Value> = candidates
+            .iter()
+            .map(|(id, scope, claim, tok, kind)| {
+                json!({
+                    "id": id,
+                    "scope": scope,
+                    "kind": kind,
+                    "token_est": tok,
+                    "preview": claim.chars().take(120).collect::<String>()
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "dry_run": true,
+            "min_tokens": min_tokens,
+            "eligible": preview.len(),
+            "claims": preview
+        }));
+    }
+
+    let mut compacted_sources = 0usize;
+    let mut atomic_created = 0usize;
+    let mut tokens_before = 0u64;
+    let mut tokens_after = 0u64;
+
+    for (id, scope, claim, tok, kind) in candidates {
+        let prompt = format!("scope: {scope}\noriginal_kind: {kind}\n\n{claim}");
+        let raw = call_llm_raw(cfg, COMPACT_SYSTEM_PROMPT, &prompt).await?;
+        let slice = extract_json_array(&raw);
+        let parsed: Vec<DistilledClaim> = serde_json::from_str(slice).unwrap_or_default();
+        if parsed.is_empty() {
+            continue;
+        }
+        let after_tok: u64 = parsed
+            .iter()
+            .map(|d| crate::core::estimate_tokens(&d.c) as u64)
+            .sum();
+        let added = apply_compaction_plan(engine, &id, &scope, parsed, "compact")?;
+        if added > 0 {
+            compacted_sources += 1;
+            atomic_created += added;
+            tokens_before += tok as u64;
+            tokens_after += after_tok;
+        }
+    }
+
+    Ok(json!({
+        "dry_run": false,
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "compacted_sources": compacted_sources,
+        "atomic_created": atomic_created,
+        "tokens_before": tokens_before,
+        "tokens_after": tokens_after
+    }))
+}
+
+/// Deterministic helper applying conflict pair verdicts with **Human Rule Protection Guardrail**:
+/// never auto-supersedes a human-authored `Rule`; downgrades to `Contradicts` instead.
+pub fn apply_pair_adjudications(
+    engine: &mut MemoryEngine,
+    pairs: &[(String, String)],
+    verdicts: &HashMap<usize, PairVerdict>,
+    agent: &str,
+) -> Result<serde_json::Value> {
+    let mut superseded_edges = 0usize;
+    let mut contradicted_edges = 0usize;
+    let mut coexisted_edges = 0usize;
+    let mut human_rules_protected = 0usize;
+
+    let tx = engine.store.conn.transaction()?;
+    for (idx, (aid, bid)) in pairs.iter().enumerate() {
+        let Some(&verdict) = verdicts.get(&idx) else {
+            continue;
+        };
+        let a_opt = tx
+            .query_row(
+                "SELECT kind FROM claims WHERE id = ?1 AND invalidated_at IS NULL",
+                params![aid],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .map(ClaimKind::from_i64);
+        let b_opt = tx
+            .query_row(
+                "SELECT kind FROM claims WHERE id = ?1 AND invalidated_at IS NULL",
+                params![bid],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .map(ClaimKind::from_i64);
+        let (Some(a_kind), Some(b_kind)) = (a_opt, b_opt) else {
+            continue;
+        };
+
+        let a_human_rule = a_kind == ClaimKind::Rule
+            && tx
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
+                    params![aid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                > 0;
+        let b_human_rule = b_kind == ClaimKind::Rule
+            && tx
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
+                    params![bid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(1)
+                > 0;
+
+        let now = crate::core::now_unix();
+        match verdict {
+            PairVerdict::SupersedeA => {
+                if a_human_rule {
+                    human_rules_protected += 1;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![bid, crate::core::EdgeRel::Contradicts.to_i64(), aid, now],
+                    )?;
+                    contradicted_edges += 1;
+                } else {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![bid, crate::core::EdgeRel::Supersedes.to_i64(), aid, now],
+                    )?;
+                    superseded_edges += 1;
+                }
+            }
+            PairVerdict::SupersedeB => {
+                if b_human_rule {
+                    human_rules_protected += 1;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![aid, crate::core::EdgeRel::Contradicts.to_i64(), bid, now],
+                    )?;
+                    contradicted_edges += 1;
+                } else {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                        params![aid, crate::core::EdgeRel::Supersedes.to_i64(), bid, now],
+                    )?;
+                    superseded_edges += 1;
+                }
+            }
+            PairVerdict::Contradict => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                    params![aid, crate::core::EdgeRel::Contradicts.to_i64(), bid, now],
+                )?;
+                contradicted_edges += 1;
+            }
+            PairVerdict::Coexist => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                    params![aid, crate::core::EdgeRel::RelatesTo.to_i64(), bid, now],
+                )?;
+                coexisted_edges += 1;
+            }
+        }
+    }
+
+    if superseded_edges + contradicted_edges + coexisted_edges > 0 {
+        crate::store::Store::bump_generation(&tx)?;
+        crate::store::Store::append_audit_in_tx(
+            &tx,
+            agent,
+            "adjudicate",
+            &format!(
+                "sup={superseded_edges},con={contradicted_edges},coex={coexisted_edges},prot={human_rules_protected}"
+            ),
+            true,
+            None,
+        )?;
+    }
+    tx.commit()?;
+    engine.refresh_etag()?;
+
+    Ok(json!({
+        "pairs_evaluated": pairs.len(),
+        "superseded": superseded_edges,
+        "contradicted": contradicted_edges,
+        "coexisted": coexisted_edges,
+        "human_rules_protected": human_rules_protected
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairAdjItem {
+    idx: usize,
+    action: String,
+}
+
+/// Batch-adjudicate active conflict pairs via Stage-2 Conflict Adjudicator LLM.
+pub async fn run_adjudicate_conflicts(
+    engine: &mut MemoryEngine,
+    cfg: &LlmConfig,
+    limit: usize,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
+    let scan = engine.scan_conflicts(limit)?;
+    let list = scan["conflicts"].as_array().cloned().unwrap_or_default();
+    if dry_run || list.is_empty() {
+        return Ok(json!({
+            "dry_run": dry_run,
+            "pairs_found": list.len(),
+            "conflicts": list
+        }));
+    }
+
+    let mut pairs = Vec::with_capacity(list.len());
+    let mut payload = Vec::with_capacity(list.len());
+    for (idx, item) in list.iter().enumerate() {
+        let aid = item["a_id"].as_str().unwrap_or("").to_string();
+        let bid = item["b_id"].as_str().unwrap_or("").to_string();
+        if aid.is_empty() || bid.is_empty() {
+            continue;
+        }
+        pairs.push((aid.clone(), bid.clone()));
+        payload.push(json!({
+            "idx": idx,
+            "scope": item["scope"],
+            "cos": item["cos"],
+            "a": { "id": aid, "kind": item["a_kind"], "claim": item["a_claim"] },
+            "b": { "id": bid, "kind": item["b_kind"], "claim": item["b_claim"] }
+        }));
+    }
+
+    let user_prompt = serde_json::to_string(&payload).unwrap_or_else(|_| "[]".into());
+    let raw = call_llm_raw(cfg, PAIR_ADJUDICATE_SYSTEM_PROMPT, &user_prompt).await?;
+    let slice = extract_json_array(&raw);
+    let parsed: Vec<PairAdjItem> = serde_json::from_str(slice).unwrap_or_default();
+    let mut verdicts = HashMap::new();
+    for item in parsed {
+        let v = match item.action.trim().to_ascii_lowercase().as_str() {
+            "supersede_a" => PairVerdict::SupersedeA,
+            "supersede_b" => PairVerdict::SupersedeB,
+            "contradict" => PairVerdict::Contradict,
+            _ => PairVerdict::Coexist,
+        };
+        verdicts.insert(item.idx, v);
+    }
+
+    let mut summary = apply_pair_adjudications(engine, &pairs, &verdicts, "adjudicate")?;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("provider".into(), json!(cfg.provider));
+        obj.insert("model".into(), json!(cfg.model));
+    }
+    Ok(summary)
 }

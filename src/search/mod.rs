@@ -557,13 +557,29 @@ impl VectorPool {
     }
 }
 
+/// Return the active SIMD acceleration backend used for f16×f32 vector dot products.
+pub fn simd_backend_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "avx2+f16c+fma";
+        }
+    }
+    "scalar-unrolled"
+}
+
+/// Public scalar reference f16×f32 dot product (used as fallback and SIMD parity oracle).
 #[inline]
-fn dot_f16_f32(a: &[f16], b: &[f32]) -> f32 {
+pub fn dot_f16_f32_scalar(a: &[f16], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
     let mut acc0 = 0.0f32;
     let mut acc1 = 0.0f32;
     let mut acc2 = 0.0f32;
     let mut acc3 = 0.0f32;
-    let chunks = a.len() / 4;
+    let chunks = n / 4;
     for i in 0..chunks {
         let j = i * 4;
         acc0 += a[j].to_f32() * b[j];
@@ -572,10 +588,74 @@ fn dot_f16_f32(a: &[f16], b: &[f32]) -> f32 {
         acc3 += a[j + 3].to_f32() * b[j + 3];
     }
     let mut sum = (acc0 + acc1) + (acc2 + acc3);
-    for i in (chunks * 4)..a.len() {
+    for i in (chunks * 4)..n {
         sum += a[i].to_f32() * b[i];
     }
     sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn dot_f16_f32_avx2_f16c(a: &[f16], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    const _: () = assert!(std::mem::size_of::<f16>() == 2);
+    let n = a.len().min(b.len());
+    let a_ptr = a.as_ptr() as *const u16;
+    let b_ptr = b.as_ptr();
+    unsafe {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let ah0 = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+            let af0 = _mm256_cvtph_ps(ah0);
+            let bf0 = _mm256_loadu_ps(b_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(af0, bf0, acc0);
+
+            let ah1 = _mm_loadu_si128(a_ptr.add(i + 8) as *const __m128i);
+            let af1 = _mm256_cvtph_ps(ah1);
+            let bf1 = _mm256_loadu_ps(b_ptr.add(i + 8));
+            acc1 = _mm256_fmadd_ps(af1, bf1, acc1);
+            i += 16;
+        }
+        acc0 = _mm256_add_ps(acc0, acc1);
+        while i + 8 <= n {
+            let ah = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+            let af = _mm256_cvtph_ps(ah);
+            let bf = _mm256_loadu_ps(b_ptr.add(i));
+            acc0 = _mm256_fmadd_ps(af, bf, acc0);
+            i += 8;
+        }
+        let hi = _mm256_extractf128_ps(acc0, 1);
+        let lo = _mm256_castps256_ps128(acc0);
+        let sum4 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(sum4);
+        let sums = _mm_add_ps(sum4, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, sums);
+        let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+        while i < n {
+            total += a[i].to_f32() * b[i];
+            i += 1;
+        }
+        total
+    }
+}
+
+/// Hardware-accelerated f16×f32 dot product (`AVX2+F16C+FMA` on x86_64, scalar fallback elsewhere).
+#[inline]
+pub fn dot_f16_f32(a: &[f16], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: CPU features verified at runtime above; bounds checked inside.
+            return unsafe { dot_f16_f32_avx2_f16c(a, b) };
+        }
+    }
+    dot_f16_f32_scalar(a, b)
 }
 
 pub fn scope_matches(actual: &str, filter: &str) -> bool {

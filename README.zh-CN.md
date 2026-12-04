@@ -4,7 +4,7 @@
 
 **人类的笔记需要散文与文件夹，但 AI 的长期记忆不需要。**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_个深模块原语-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -29,10 +29,10 @@
 | **真相源存储** | 散碎 `.md` 文件 + YAML 文本解析 + 文件锁与脏标记竞争 | **单文件 SQLite WAL (`brain.db`)** + 按年自动冷分片 (`cold/archive-YYYY.db`) |
 | **冷启动与内存** | ~1,900ms 冷启动 · 多开客户端占用 180MB × N | **`<3ms` 透明 `stdio` 薄壳** → 自动唤醒单实例本地热守护进程（空闲 30 分钟自动休眠） |
 | **工具定义税** | 15 个细粒度工具占用 ~7,745 Tokens | **直省 86% Token** —— **4 个深原语**（`mem_boot` / `mem_recall` / `mem_commit` / `mem_ops`）+ 单行短键紧凑 JSON |
-| **混合检索引擎** | 评分前全量拉正文 + Python 倒排 + 全排序 | **两阶段 C 级 FTS5 (`jieba-rs` + NFKC) + SIMD `f16` 向量池 + RRF + 一跳图谱 + `token_budget` 贪心装箱** |
-| **防膨胀自愈** | 重复记录与旧决策永久堆积 | **写入 0ms 本地余弦去重（`>=0.985`）与冲突预警（`0.86..0.985`）**、双时态 `supersedes`、TTL 过期、90 天零命中事实自动归档 |
-| **全生态 AI 兼容** | 仅支持单一 MCP stdio | **MCP `stdio` + MCP Streamable HTTP (`/mcp`) + REST/OpenAPI 3.1 (`/v1/*`) + 极速 CLI + 一键多端接入 (`memory connect`)** |
-| **安全与防泄露** | 明文数据库推送 / 简陋正则扫描 | **物理零删除**、8 位短版本乐观锁、库内 SHA-256 哈希链审计、**`zstd + ChaCha20-Poly1305` 端到端密文快照（`.sbk`）** |
+| **混合检索引擎** | 评分前全量拉正文 + Python 倒排 + 全排序 | **两级加权 FTS5 (`jieba-rs` + NFKC) + 硬件 `AVX2+F16C+FMA` SIMD `f16` 向量池 + 余弦校准 RRF + `--hist` 冷库穿透 + `--explain` 拆解** |
+| **防膨胀自愈** | 重复记录与旧决策永久堆积 | **写入 0ms 余弦去重与冲突护栏**、`memory compact` / `memory adjudicate`（人类规则保护）、`memory sync-rules` 规则投射、TTL 过期与 90 天衰减 |
+| **全生态 AI 兼容** | 仅支持单一 MCP stdio | **MCP `stdio` + Streamable HTTP (`/mcp`) + REST/OpenAPI 3.1 (`/v1/*`) + 零依赖内嵌 `/ui` 控制台 + CLI + 原生生命周期 Hook** |
+| **安全与多端同步** | 明文数据库推送 / 手动拷贝冲突 | **物理零删除**、SHA-256 审计链、**`.sbk` 密文快照**、**无服务端 `.sbo` 端到端加密增量多端同步 (`memory sync`)**、Ed25519 发布签名 |
 
 ---
 

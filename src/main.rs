@@ -4,11 +4,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use memory::backup::{
     create_encrypted_backup, export_memory, import_obsidian_vault, restore_encrypted_backup,
 };
+use memory::config::{
+    config_path, load_config, redacted_config_json, save_config, set_config_key,
+};
 use memory::core::{
     BUILD_ID, BootReq, ClaimKind, CommitOp, CommitReq, MemoryError, OpsAction, OpsReq, RecallReq,
     Result, VERSION,
 };
 use memory::engine::MemoryEngine;
+use memory::eval::{load_eval_cases, run_builtin_eval, run_eval};
 use memory::ipc::{
     DEFAULT_IDLE_SLEEP_SECS, IpcRequest, normalize_data_dir_key, run_daemon, send_or_spawn,
     spawn_daemon_detached, try_drain, try_ping, try_reload,
@@ -18,11 +22,16 @@ use memory::northbound::connector::{
     is_binary_in_path, load_connect_state,
 };
 use memory::northbound::hooks::handle_hook_event;
+use memory::northbound::http::load_or_create_http_token;
 use memory::northbound::mcp::run_mcp_stdio;
+use memory::rules_sync::run_sync_rules;
 use memory::scope::{detect_git_scope, load_active_data_dir_pointer};
-use memory::search::build_embedder;
-use memory::southbound::{LlmConfig, run_distill_batch};
+use memory::search::{build_embedder, simd_backend_name};
+use memory::southbound::{
+    LlmConfig, run_adjudicate_conflicts, run_compact_claims, run_distill_batch,
+};
 use memory::store::Store;
+use memory::sync::{sync_pull, sync_push, sync_status};
 use memory::upgrade::run_self_upgrade;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -109,6 +118,43 @@ enum L0Action {
 }
 
 #[derive(Subcommand, Debug)]
+enum ConfigAction {
+    /// Display `<data_dir>/config.toml` (API key masked)
+    Show,
+    /// Set a dotted key (e.g. `llm.provider`, `llm.base_url`, `llm.api_key`, `llm.model`, `daemon.auto_distill`, `sync.dir`)
+    Set { key: String, value: String },
+    /// Create `<data_dir>/config.toml` with defaults if missing (or from current env vars)
+    Init {
+        /// Seed `[llm]` values from currently exported `MEMORY_LLM_*` environment variables
+        #[arg(long, default_value_t = false)]
+        from_env: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncAction {
+    /// Encrypt and append local delta frame (`.sbo`) to the shared sync directory
+    Push {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, env = "MEMORY_SYNC_KEY")]
+        key: String,
+    },
+    /// Decrypt, verify, and conflict-free merge remote device `.sbo` frames
+    Pull {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, env = "MEMORY_SYNC_KEY")]
+        key: String,
+    },
+    /// Inspect local push watermark and remote pending delta frames
+    Status {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
     /// Start thin <3ms MCP stdio server forwarding to the single warm local daemon
     Stdio,
@@ -164,6 +210,9 @@ enum Commands {
         /// Disable automatic Git repository scope detection from cwd
         #[arg(long, default_value_t = false)]
         no_auto_scope: bool,
+        /// Include per-hit retrieval score diagnostics (FTS/Cosine/Scope/Path/ACT-R breakdown)
+        #[arg(long, default_value_t = false)]
+        explain: bool,
     },
 
     /// Direct lookup of one or more claims by compact ID (`c_xxxxxxxx`)
@@ -295,6 +344,73 @@ enum Commands {
     Distill {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+
+    /// Compress verbose legacy claims (`token_est >= min_tokens`) into `<40`-token zero-prose atomic claims
+    Compact {
+        #[arg(long, default_value_t = 120)]
+        min_tokens: u32,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Batch-adjudicate active conflict pairs via Stage-2 Conflict Adjudicator LLM (preserves human Rules)
+    Adjudicate {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Manage persistent `<data_dir>/config.toml` (bridges GUI IDE env isolation for daemon auto-distill)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Run golden retrieval evaluation & latency regression gate (`Recall@1/3/5`, `MRR`, `p50/p95`)
+    Eval {
+        /// Path to JSON/JSONL evaluation dataset (omit to run built-in synthetic benchmark)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Run self-contained synthetic multilingual/code evaluation suite
+        #[arg(long, default_value_t = false)]
+        builtin: bool,
+        /// Fail with non-zero exit code if Recall@5 is below this threshold (e.g. `0.90`)
+        #[arg(long)]
+        min_recall5: Option<f64>,
+    },
+
+    /// Project top global + repo `rule`/`pitfall` claims into `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules/`
+    SyncRules {
+        /// Target(s): `all` (default), `agents`, `claude`, `cursor`
+        #[arg(long, value_delimiter = ',')]
+        target: Vec<String>,
+        /// Target repository directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Override auto-detected Git scope
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value_t = 600)]
+        budget: u32,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Serverless multi-device E2EE append-only delta sync (`.sbo` frames over OneDrive/iCloud/Git)
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+
+    /// Open (or print URL for) the embedded zero-dependency local Web Console (`GET /ui`)
+    Ui {
+        /// Print authenticated URL without launching the system browser
+        #[arg(long, default_value_t = false)]
+        no_open: bool,
     },
 
     /// Create zstd + ChaCha20-Poly1305 encrypted snapshot (.sbk) with GFS rotation
@@ -730,6 +846,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             hist,
             strict_scope,
             no_auto_scope,
+            explain,
         } => {
             let kinds = if kind.is_empty() {
                 None
@@ -758,6 +875,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 files,
                 strict_scope: if strict_scope { Some(true) } else { None },
                 prefer_scope: None,
+                explain: if explain { Some(true) } else { None },
             })
             .unwrap_or_default();
             ipc_print_with_cwd(&ctx, "mem_recall", params, !no_auto_scope).await
@@ -1112,7 +1230,8 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 .ok()
                 .and_then(|d| detect_git_scope(&d));
             let hooks_installed = inspect_installed_hooks();
-            let auto_distill_llm = LlmConfig::from_env_optional().is_some();
+            let auto_distill_llm = LlmConfig::from_env_or_config(&data_dir).is_some();
+            let cfg_path = config_path(&data_dir);
 
             let active = status_data
                 .as_ref()
@@ -1137,6 +1256,8 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 "healthy": healthy,
                 "version": VERSION,
                 "build_id": BUILD_ID,
+                "simd_backend": simd_backend_name(),
+                "config_file": cfg_path.exists().then(|| cfg_path.display().to_string()),
                 "binary": exe.map(|p| p.display().to_string()),
                 "in_path": in_path,
                 "data_dir": normalize_data_dir_key(&data_dir),
@@ -1190,7 +1311,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             Ok(())
         }
         Commands::Distill { limit } => {
-            let cfg = LlmConfig::from_env()?;
+            let cfg = LlmConfig::resolve(&data_dir)?;
             let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
             let mut out = run_distill_batch(&mut engine, &cfg, limit).await?;
             let reloaded = try_reload(&data_dir).await;
@@ -1198,6 +1319,238 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
             }
             print_output(&out, cli.format);
+            Ok(())
+        }
+        Commands::Compact {
+            min_tokens,
+            limit,
+            dry_run,
+        } => {
+            let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+            let mut out = if dry_run {
+                let dummy = LlmConfig {
+                    provider: "dry-run".into(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    model: String::new(),
+                };
+                run_compact_claims(&mut engine, &dummy, min_tokens, limit, true).await?
+            } else {
+                let cfg = LlmConfig::resolve(&data_dir)?;
+                run_compact_claims(&mut engine, &cfg, min_tokens, limit, false).await?
+            };
+            if !dry_run {
+                let reloaded = try_reload(&data_dir).await;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+                }
+            }
+            print_output(&out, cli.format);
+            Ok(())
+        }
+        Commands::Adjudicate { limit, dry_run } => {
+            let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+            let mut out = if dry_run {
+                let dummy = LlmConfig {
+                    provider: "dry-run".into(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    model: String::new(),
+                };
+                run_adjudicate_conflicts(&mut engine, &dummy, limit, true).await?
+            } else {
+                let cfg = LlmConfig::resolve(&data_dir)?;
+                run_adjudicate_conflicts(&mut engine, &cfg, limit, false).await?
+            };
+            if !dry_run {
+                let reloaded = try_reload(&data_dir).await;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+                }
+            }
+            print_output(&out, cli.format);
+            Ok(())
+        }
+        Commands::Config { action } => {
+            let p = config_path(&data_dir);
+            match action {
+                ConfigAction::Show => {
+                    let cfg = load_config(&data_dir);
+                    print_output(&redacted_config_json(&cfg, &p), cli.format);
+                }
+                ConfigAction::Set { key, value } => {
+                    let mut cfg = load_config(&data_dir);
+                    set_config_key(&mut cfg, &key, &value)?;
+                    let saved = save_config(&data_dir, &cfg)?;
+                    print_output(&redacted_config_json(&cfg, &saved), cli.format);
+                }
+                ConfigAction::Init { from_env } => {
+                    let mut cfg = load_config(&data_dir);
+                    if from_env {
+                        if let Ok(v) = std::env::var("MEMORY_LLM_PROVIDER") {
+                            cfg.llm.provider = v;
+                        }
+                        if let Ok(v) = std::env::var("MEMORY_LLM_BASE_URL") {
+                            cfg.llm.base_url = v;
+                        }
+                        if let Ok(v) = std::env::var("MEMORY_LLM_API_KEY")
+                            .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                        {
+                            cfg.llm.api_key = v;
+                        }
+                        if let Ok(v) = std::env::var("MEMORY_LLM_MODEL") {
+                            cfg.llm.model = v;
+                        }
+                    }
+                    let saved = save_config(&data_dir, &cfg)?;
+                    print_output(&redacted_config_json(&cfg, &saved), cli.format);
+                }
+            }
+            Ok(())
+        }
+        Commands::Eval {
+            file,
+            builtin,
+            min_recall5,
+        } => {
+            let summary = match (builtin, file.as_deref()) {
+                (false, Some(path)) => {
+                    let cases = load_eval_cases(path)?;
+                    let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+                    run_eval(&mut engine, &cases)?
+                }
+                _ => {
+                    let tmp = std::env::temp_dir().join(format!(
+                        "memory-eval-{}-{}",
+                        std::process::id(),
+                        memory::core::now_unix()
+                    ));
+                    let res = run_builtin_eval(&tmp);
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    res?
+                }
+            };
+            let val = serde_json::to_value(&summary).unwrap_or_default();
+            print_output(&val, cli.format);
+            if let Some(min_r5) = min_recall5 {
+                if summary.recall_at_5 < min_r5 {
+                    return Err(MemoryError::Internal(format!(
+                        "eval gate FAILED: Recall@5 {:.4} < required {:.4}",
+                        summary.recall_at_5, min_r5
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Commands::SyncRules {
+            target,
+            dir,
+            scope,
+            budget,
+            dry_run,
+        } => {
+            let repo_dir = dir
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+            let out = run_sync_rules(
+                &mut engine,
+                &repo_dir,
+                &target,
+                scope.as_deref(),
+                budget,
+                dry_run,
+            )?;
+            print_output(&out, cli.format);
+            Ok(())
+        }
+        Commands::Sync { action } => {
+            let resolve_sync_dir = |opt: Option<PathBuf>| -> Result<PathBuf> {
+                if let Some(d) = opt {
+                    return Ok(d);
+                }
+                let cfg = load_config(&data_dir);
+                if !cfg.sync.dir.trim().is_empty() {
+                    return Ok(PathBuf::from(cfg.sync.dir));
+                }
+                Err(MemoryError::InvalidArgs(
+                    "sync directory required via `--dir <path>` or `memory config set sync.dir <path>`"
+                        .into(),
+                ))
+            };
+            match action {
+                SyncAction::Push { dir, key } => {
+                    let sdir = resolve_sync_dir(dir)?;
+                    let store = Store::open(&data_dir)?;
+                    let rep = sync_push(&store, &sdir, &key)?;
+                    print_output(&rep, cli.format);
+                }
+                SyncAction::Pull { dir, key } => {
+                    let sdir = resolve_sync_dir(dir)?;
+                    let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+                    let mut rep = sync_pull(&mut engine, &sdir, &key)?;
+                    let reloaded = try_reload(&data_dir).await;
+                    if let Some(obj) = rep.as_object_mut() {
+                        obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+                    }
+                    print_output(&rep, cli.format);
+                }
+                SyncAction::Status { dir } => {
+                    let sdir = resolve_sync_dir(dir)?;
+                    let store = Store::open(&data_dir)?;
+                    let rep = sync_status(&store, &sdir)?;
+                    print_output(&rep, cli.format);
+                }
+            }
+            Ok(())
+        }
+        Commands::Ui { no_open } => {
+            // Ensure warm daemon with HTTP server is running
+            if try_ping(&data_dir).await.is_err() {
+                spawn_daemon_detached(
+                    &data_dir,
+                    semantic,
+                    cli.model.as_deref(),
+                    Some(cli.http_port),
+                )?;
+                for _ in 0..40 {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if check_http_health(cli.http_port).await {
+                        break;
+                    }
+                }
+            }
+            let token = load_or_create_http_token(&data_dir)?;
+            let url = format!("http://127.0.0.1:{}/ui#token={token}", cli.http_port);
+            let mut opened = false;
+            if !no_open {
+                #[cfg(target_os = "windows")]
+                {
+                    opened = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .spawn()
+                        .is_ok();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    opened = std::process::Command::new("open").arg(&url).spawn().is_ok();
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    opened = std::process::Command::new("xdg-open")
+                        .arg(&url)
+                        .spawn()
+                        .is_ok();
+                }
+            }
+            print_output(
+                &json!({
+                    "url": format!("http://127.0.0.1:{}/ui", cli.http_port),
+                    "authenticated_url": url,
+                    "browser_opened": opened
+                }),
+                cli.format,
+            );
             Ok(())
         }
         Commands::Backup { key, out } => {

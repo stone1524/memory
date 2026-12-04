@@ -1,10 +1,14 @@
 pub mod backup;
+pub mod config;
 pub mod core;
 pub mod engine;
+pub mod eval;
 pub mod ipc;
 pub mod northbound;
+pub mod rules_sync;
 pub mod scope;
 pub mod search;
 pub mod southbound;
 pub mod store;
+pub mod sync;
 pub mod upgrade;

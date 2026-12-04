@@ -168,6 +168,16 @@ impl EdgeRel {
             EdgeRel::DerivedFrom => "drv",
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeRel::Supersedes => "supersedes",
+            EdgeRel::Contradicts => "contradicts",
+            EdgeRel::DependsOn => "depends_on",
+            EdgeRel::RelatesTo => "relates_to",
+            EdgeRel::DerivedFrom => "derived_from",
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -294,6 +304,29 @@ pub struct RecallReq {
     #[serde(default)]
     #[schemars(skip)]
     pub prefer_scope: Option<String>,
+    /// Optional score breakdown diagnostic (`--explain` / `/v1/recall` / `/ui`; omitted from MCP schema).
+    #[serde(default)]
+    #[schemars(skip)]
+    pub explain: Option<bool>,
+}
+
+/// Per-hit retrieval score diagnostics returned only when `RecallReq.explain == Some(true)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallExplain {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lex_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sem_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cos: Option<f32>,
+    pub ident_boost: f32,
+    pub tier_boost: f32,
+    pub path_boost: f32,
+    pub hit_boost: f32,
+    pub decay: f32,
+    pub kind_boost: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cold: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -322,6 +355,14 @@ pub struct RecallHit {
     /// Present only if `hist=true` and record is invalidated/cold.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inv: Option<i64>,
+    /// Present only if retrieved via federated cold-archive search (`hist=true`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[schemars(skip)]
+    pub cold: Option<bool>,
+    /// Present only if `explain=true`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[schemars(skip)]
+    pub ex: Option<RecallExplain>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -4,7 +4,7 @@
 
 **Human notes are written in prose and folders. AI memory shouldn't be.**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_Deep_Primitives-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -29,10 +29,10 @@
 | **Storage Truth** | Scattered `.md` files + YAML hacks + lock/dirty-marker races | **Single-file SQLite WAL (`brain.db`)** + automatic yearly cold shards (`cold/archive-YYYY.db`) |
 | **Cold Start & RAM** | ~1,900ms cold start · ~180MB × N clients | **`<3ms` thin `stdio` shim** → single warm local IPC daemon (30-min idle auto-sleep) |
 | **Context Schema Tax** | ~7,745 tokens across 15 granular tools | **-86% tokens** — **4 deep primitives** (`mem_boot`, `mem_recall`, `mem_commit`, `mem_ops`) + compact short-key JSON |
-| **Hybrid Retrieval** | Full-table body reads + Python BM25 + full matrix sort | **Two-phase C-level FTS5 (`jieba-rs` + NFKC) + SIMD `f16` vectors + RRF + 1-hop graph + greedy `token_budget` packer** |
-| **Memory Hygiene** | Duplicates & outdated prose accumulate forever | **Real-time cosine dedup (`>=0.985`) & conflict warning (`0.86..0.985`)**, bi-temporal `supersedes`, TTL expiry, 90-day orphan fact decay |
-| **Universal AI Reach** | Single MCP stdio transport | **MCP `stdio` + MCP Streamable HTTP (`/mcp`) + REST/OpenAPI 3.1 (`/v1/*`) + CLI + `memory connect --target all`** |
-| **Security & Backups** | Plaintext SQLite / regex scans | **No physical delete**, 8-hex version locks, SHA-256 hash-chained audit inside SQLite, **`zstd + ChaCha20-Poly1305` E2E encrypted `.sbk` snapshots** |
+| **Hybrid Retrieval** | Full-table body reads + Python BM25 + full matrix sort | **Two-phase weighted FTS5 (`jieba-rs` + NFKC) + hardware `AVX2+F16C+FMA` SIMD `f16` vectors + calibrated RRF + federated cold `--hist` + `--explain`** |
+| **Memory Hygiene** | Duplicates & outdated prose accumulate forever | **Real-time cosine dedup & conflict gate**, `memory compact` / `memory adjudicate` (Human Rule Protection), `memory sync-rules`, TTL expiry & 90-day decay |
+| **Universal AI Reach** | Single MCP stdio transport | **MCP `stdio` + Streamable HTTP (`/mcp`) + REST/OpenAPI 3.1 (`/v1/*`) + Embedded `/ui` Console + CLI + Native Lifecycle Hooks** |
+| **Security & Sync** | Plaintext SQLite / manual file copy | **Zero physical delete**, SHA-256 audit chain, **`.sbk` E2EE snapshots**, **serverless `.sbo` E2EE multi-device delta sync (`memory sync`)**, Ed25519 release signing |
 
 ---
 

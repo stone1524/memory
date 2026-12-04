@@ -309,6 +309,43 @@ pub async fn dispatch_daemon_async(
             }
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
+        "__boot_context" => {
+            let req_scope = params
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .or(auto_scope);
+            let budget = params
+                .get("budget")
+                .and_then(|v| v.as_u64())
+                .map(|b| b as u32)
+                .unwrap_or(220);
+            let mut guard = engine.lock().await;
+            let boot = guard.boot(BootReq {
+                etag: None,
+                scope: req_scope.clone(),
+            })?;
+            let recall = guard.recall_with_precomputed(
+                RecallReq {
+                    q: None,
+                    scope: req_scope,
+                    kinds: Some(vec![
+                        crate::core::ClaimKind::Rule,
+                        crate::core::ClaimKind::Pitfall,
+                        crate::core::ClaimKind::Decision,
+                    ]),
+                    budget: Some(budget),
+                    hop: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            if let Ok(mut snap) = boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(serde_json::json!({ "boot": boot, "recall": recall }))
+        }
         "__ping" => Ok(serde_json::json!({
             "pong": true,
             "build_id": BUILD_ID,
@@ -716,9 +753,16 @@ pub async fn run_daemon(
         let bg_etag = boot_etag_snap.clone();
         let bg_active = last_active.clone();
         let bg_shutdown = shutdown.clone();
+        let bg_data_dir = data_dir.clone();
+        let file_cfg = crate::config::load_config(&data_dir);
         let auto_distill_enabled = std::env::var("MEMORY_AUTO_DISTILL")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
+            .unwrap_or(file_cfg.daemon.auto_distill);
+        let effective_idle_sleep = if idle_sleep_secs > 0 {
+            idle_sleep_secs
+        } else {
+            file_cfg.daemon.idle_sleep_secs
+        };
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -736,12 +780,12 @@ pub async fn run_daemon(
                     let _ = guard.flush_pending_hits();
                 }
 
-                // 2) Off-lock idle auto-distillation (if LLM endpoint configured)
+                // 2) Off-lock idle auto-distillation (if LLM endpoint configured via env or config.toml)
                 if auto_distill_enabled
                     && idle >= IDLE_AUTO_DISTILL_SECS
                     && now >= distill_backoff_until
                 {
-                    if let Some(cfg) = LlmConfig::from_env_optional() {
+                    if let Some(cfg) = LlmConfig::from_env_or_config(&bg_data_dir) {
                         let has_pending = {
                             let guard = bg_engine.lock().await;
                             guard
@@ -816,7 +860,7 @@ pub async fn run_daemon(
                 }
 
                 // 4) Idle auto-sleep
-                if idle_sleep_secs > 0 && idle >= idle_sleep_secs as i64 {
+                if effective_idle_sleep > 0 && idle >= effective_idle_sleep as i64 {
                     tracing::info!("daemon idle for {idle}s; shutting down cleanly");
                     bg_shutdown.notify_waiters();
                     break;
