@@ -25,12 +25,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
-          - os: macos-14
-            target: aarch64-apple-darwin
-            ext: ""
-          - os: macos-14
-            target: x86_64-apple-darwin
-            ext: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -60,8 +54,42 @@ jobs:
           name: memory-${{ matrix.target }}
           path: dist/
 
+  build-macos:
+    name: Build macOS (arm64 + x64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS release binaries
+        env:
+          MEMORY_RELEASE_PUBKEY: ${{ vars.MEMORY_RELEASE_PUBKEY }}
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Stage macOS artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/memory dist/memory-aarch64-apple-darwin
+          cp target/x86_64-apple-darwin/release/memory dist/memory-x86_64-apple-darwin
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-macos-all
+          path: dist/
+
   publish:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
