@@ -76,38 +76,164 @@ flowchart LR
 
 ## 🚀 快速开始
 
-```bash
-# 方式 1：npx 零配置启动（自动下载并校验 SHA-256 原生二进制）
-npx -y @stone1524/memory@latest ops status
+### 1. 安装
 
-# 方式 2：从源码编译（Rust 1.85+）
+**方式 A：直接下载预编译单文件二进制（推荐，内置本地 ONNX 跨语言语义检索）**
+
+前往 [GitHub Releases](https://github.com/stone1524/memory/releases/latest) 下载对应平台产物并对照 `SHA256SUMS.txt` 校验：
+
+```powershell
+# Windows (PowerShell)
+Invoke-WebRequest -Uri "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-pc-windows-msvc.exe" -OutFile "memory.exe"
+```
+
+```bash
+# Linux (x86_64)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-unknown-linux-gnu" -o memory && chmod +x memory
+
+# macOS (Apple Silicon)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-aarch64-apple-darwin" -o memory && chmod +x memory
+
+# macOS (Intel)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-apple-darwin" -o memory && chmod +x memory
+```
+
+**方式 B：从源码编译（Rust 1.85+）**
+
+```bash
 git clone https://github.com/stone1524/memory.git
 cd memory
 cargo build --release
-
-# 一键接入本机所有 AI 客户端（自动写入 MCP 配置、紧凑 SKILL.md 与 HTTP/OpenAPI 凭证）
-memory connect --target all
 ```
 
-### 常用极速命令
+### 2. 一键接入所有 AI 客户端
 
 ```bash
-# 会话启动快照（后续携带 --etag 触发 19 字节 0-SQL 秒跳过）
-memory boot
+# 自动写入本机已安装客户端的 MCP 配置、紧凑 SKILL.md 与 HTTP/OpenAPI 连接信息
+memory connect --target all
 
-# 写入高密度原子命题（支持 rule | decision | pitfall | workflow | fact）
+# 或仅接入指定客户端
+memory connect --target antigravity --target zcode --target codex --target claude --target cursor --target windsurf
+```
+
+接入完成后**重启对应 AI 客户端**即可生效。
+
+---
+
+## 📖 使用指南
+
+### 1. 在 AI 对话中直接使用（最常用，零手动操作）
+
+完成 `memory connect` 后，日常无需敲命令，直接用自然语言跟 AI 对话即可：
+
+- **开场自动加载上下文**：新会话会自动调用 `mem_boot`（后续携带 `etag` 仅回 32 字节、0 次 SQL 扫描）和 `mem_recall`。
+- **随手沉淀规则 / 决策 / 踩坑**：
+  - *“记住：我所有 Python 项目统一使用 `uv`，不要用 `pip`。”*
+  - *“把刚才排查出的 Windows 管道继承问题记为 `proj:memory` 的 pitfall。”*
+- **更新或推翻旧记忆**（自动建立双时态 `supersedes` 链路，物理零删除）：
+  - *“更新一下记忆：本地服务端口改成 8080 了，替代掉旧规则。”*
+- **中英文跨语言混合检索**：
+  - 用英文问也能精准命中中文规则（反之亦然），由本地 `multilingual-e5-small` ONNX + FTS5 RRF 混合驱动。
+
+### 2. 命令行（CLI）高频速查
+
+可通过 `MEMORY_DATA_DIR` 指定数据目录（省略时默认使用系统本地应用数据目录）：
+
+```bash
+# 会话启动快照（后续携带 --etag 触发 0-SQL 秒跳过）
+memory boot
+memory boot --etag <etag>
+
+# 按 Token 预算自动贪心装箱的跨语言混合召回
+memory recall "SQLite 冷热归档架构" --budget 600
+memory recall "privacy protection" --scope proj:secondbrain --hist   # --hist 可穿透查询被替代的历史
+
+# 写入高密度原子命题（kind 支持: rule | decision | pitfall | workflow | fact）
 memory commit "实时记忆内核采用单文件 SQLite WAL + 按年冷分片归档。" \
   --kind decision --scope proj:memory --tags rust,sqlite
 
-# 按 600 Token 预算自动贪心装箱的混合召回
-memory recall "SQLite 冷热归档架构" --budget 600
+# 写入新规则并替代旧命题 ID
+memory commit "本地接口端口统一改为 8080。" --kind rule --scope proj:api --sup c_old12345
 
-# 生成 zstd + ChaCha20-Poly1305 端到端加密快照并执行 7日/4周/12月 轮转
+# 原始批量 JSON 提交（支持 add / set / inval / restore / l0_set / episode）
+memory commit --json '{"ops":[{"op":"l0_set","slot":"persona","c":"偏爱极简 Rust 与零外部依赖方案。"}]}'
+
+# 查看引擎状态、校验 SHA-256 审计链完整性、执行日常冷归档维护
+memory ops status
+memory ops verify-audit
+memory ops nightly
+```
+
+### 3. 全生态 HTTP / MCP Streamable HTTP / OpenAPI 3.1 接入
+
+本地热守护进程运行时会自动监听回环地址 `http://127.0.0.1:47321`（空闲 30 分钟自动休眠释放内存，下次调用毫秒级拉起）：
+
+- **健康检查**：`GET http://127.0.0.1:47321/health`
+- **OpenAPI 3.1 规范**：`GET http://127.0.0.1:47321/openapi.json`（可直接导入 OpenWebUI、Dify、ChatGPT Actions）
+- **MCP Streamable HTTP**：`POST http://127.0.0.1:47321/mcp`
+- **REST 端点**：`POST /v1/boot`、`/v1/recall`、`/v1/commit`、`/v1/ops`
+
+自动生成的鉴权 Bearer Token 与接入配置保存在 `<data-dir>/http-client-info.json`：
+
+```bash
+curl -s http://127.0.0.1:47321/v1/recall \
+  -H "Authorization: Bearer $(cat <data-dir>/http.token)" \
+  -H "Content-Type: application/json" \
+  -d '{"q":"安全红线与部署规则","budget":500}'
+```
+
+### 4. 从旧 Obsidian 知识库迁移 & 按需导出给人类看
+
+```bash
+# 洁净迁移活跃笔记入库（硬编码跳过 95_Private、98_Archive、.obsidian，自动将 40_Persona 蒸馏为 L0）
+memory import-vault /path/to/your/ObsidianVault
+
+# 需要人类阅读或备份文本时，随时一键导出为 Markdown 或 JSONL
+memory export --format md --out ./memory-export
+memory export --format jsonl --out ./memory-export.jsonl
+```
+
+### 5. 端到端加密备份、离线异步蒸馏与一键热升级
+
+```bash
+# 生成 zstd + Argon2id + ChaCha20-Poly1305 端到端加密快照（自动执行 7日/4周/12月 GFS 轮转）
 memory backup --key "$MEMORY_BACKUP_KEY"
+memory restore-snapshot /path/to/snapshot.sbk --key "$MEMORY_BACKUP_KEY"
 
-# 一键公钥/SHA-256 验签热升级（支持 Windows 运行中无中断交接并刷新客户端配置）
+# 后台异步蒸馏 L2 原始对话碎片（支持 OpenAI / DeepSeek / Ollama / Anthropic / Gemini）
+MEMORY_LLM_PROVIDER=openai MEMORY_LLM_API_KEY="sk-..." MEMORY_LLM_MODEL="gpt-4o-mini" \
+  memory distill --limit 20
+
+# 检查或执行 SHA-256 / Ed25519 验签自更新（支持 Windows 运行中无中断二进制替换）
+memory upgrade --check
 memory upgrade
 ```
+
+### 6. 环境变量与支持的本地 ONNX 模型
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `MEMORY_DATA_DIR` | 系统本地数据目录 | 存放 `brain.db`、`cold/`、`models/`、`snapshots/` |
+| `MEMORY_MODEL` | `multilingual-e5-small` | 本地 ONNX 语义向量模型（首次调用自动缓存到本地） |
+| `MEMORY_NO_SEMANTIC` | `false` | 设为 `true`（或传 `--no-semantic`）时切换为纯 FTS5 BM25 零模型模式 |
+| `MEMORY_HTTP_PORT` | `47321` | 本机 HTTP / Streamable MCP 端口 |
+| `MEMORY_AGENT` | `cli` | 写入 SHA-256 审计链的 Agent 来源标识 |
+| `MEMORY_BACKUP_KEY` | — | `backup` / `restore-snapshot` 加解密口令 |
+| `MEMORY_LLM_PROVIDER` / `MEMORY_LLM_BASE_URL` / `MEMORY_LLM_API_KEY` / `MEMORY_LLM_MODEL` | `openai` | 可选的后台异步蒸馏（`memory distill`）LLM 接口配置 |
+
+**内置支持的本地 ONNX 模型（`--model` / `MEMORY_MODEL`）**：
+`multilingual-e5-small` *（默认，384 维）* · `multilingual-e5-base` *（768 维）* · `multilingual-e5-large` *（1024 维）* · `bge-small-zh-v1.5` *（512 维）* · `bge-large-zh-v1.5` *（1024 维）* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *（384 维）* · `jina-embeddings-v2-base-code` *（768 维）*。
+
+---
+
+## 🧰 4 个深模块原语（短键紧凑 JSON）
+
+| 工具 | 用途 | 响应亮点 |
+|---|---|---|
+| `mem_boot` | 会话启动（`etag?`, `scope?`） | `{"u":1,"e":"8f2a9c11","l0":{...},"scopes":{...},"q":0}`（无变更仅回 32 字节 `{"u":1,"e":"...","uc":true}`） |
+| `mem_recall` | 混合 RRF + 一跳图谱 + 预算装箱 | `{"u":1,"tk":420,"h":[{"i":"c_9x4k2m","v":"a1b2c3d4","k":"decision","s":"proj:memory","t":...,"c":"..."}]}` |
+| `mem_commit` | 原子批量增/改/失效/恢复/L0/碎片 | `{"ok":true,"e":"...","res":[...],"warn":[{"new_id":"...","near_id":"...","cos":0.89,"near_c":"..."}]}` |
+| `mem_ops` | `status` · `queue` · `batches` · `verify_audit` · `nightly` | 状态诊断、SHA-256 审计链校验与冷热分层维护 |
 
 ---
 

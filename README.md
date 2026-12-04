@@ -76,47 +76,153 @@ flowchart LR
 
 ## 🚀 Quick Start
 
-### Install / Build
+### 1. Install
+
+**Option A — Prebuilt Native Binary (Recommended, includes local ONNX semantic search)**
+
+Download the binary for your OS from [GitHub Releases](https://github.com/stone1524/memory/releases/latest) and verify against `SHA256SUMS.txt`:
+
+```powershell
+# Windows (PowerShell)
+Invoke-WebRequest -Uri "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-pc-windows-msvc.exe" -OutFile "memory.exe"
+```
 
 ```bash
-# Zero-install via npx (downloads SHA-256 verified native binary)
-npx -y @stone1524/memory@latest ops status
+# Linux (x86_64)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-unknown-linux-gnu" -o memory && chmod +x memory
 
-# Or build from source (Rust 1.85+)
+# macOS (Apple Silicon)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-aarch64-apple-darwin" -o memory && chmod +x memory
+
+# macOS (Intel)
+curl -fL "https://github.com/stone1524/memory/releases/latest/download/memory-x86_64-apple-darwin" -o memory && chmod +x memory
+```
+
+**Option B — Build from Source (Rust 1.85+)**
+
+```bash
 git clone https://github.com/stone1524/memory.git
 cd memory
 cargo build --release
 ```
 
-### Connect All Your AI Clients in 1 Command
+### 2. Connect All Your AI Clients in 1 Command
 
 ```bash
 # Auto-registers MCP stdio + compact SKILL.md + HTTP/OpenAPI connection info
 memory connect --target all
 
-# Or target specific clients
-memory connect --target antigravity --target zcode --target codex --target claude --target cursor
+# Or pick specific clients
+memory connect --target claude --target cursor --target codex --target antigravity --target zcode --target windsurf
 ```
 
-### Direct CLI & Universal HTTP / OpenAPI
+Restart your AI client(s) once — that's it.
+
+---
+
+## 📖 Usage Guide
+
+### 1. Everyday Usage Inside AI Clients (Zero Manual Commands)
+
+Once connected, you don't need to memorize CLI flags — just talk to your AI agent naturally:
+
+- **Load preferences & project context automatically**: On a new session, the agent calls `mem_boot` (using `etag` on subsequent turns for a 32-byte 0-SQL skip) and `mem_recall`.
+- **Save rules, decisions, or pitfalls**:
+  - *"Remember: always use `uv` instead of `pip` across all Python projects."*
+  - *"Save this debugging pitfall to memory under `proj:my-app`."*
+- **Update or supersede outdated knowledge** (keeps full bi-temporal history, zero physical delete):
+  - *"Update memory: our local service port is now 8080, superseding the old rule."*
+- **Cross-lingual hybrid search**:
+  - Ask in English to recall Chinese notes (or vice versa) powered by local `multilingual-e5-small` ONNX + FTS5 RRF.
+
+### 2. CLI Cheatsheet
+
+Set `MEMORY_DATA_DIR` (optional; defaults to OS local app data directory) to point all commands at your memory store:
 
 ```bash
-# L0 boot snapshot (pass --etag on subsequent turns for 19-byte 0-SQL skip)
+# L0 boot snapshot (pass --etag <e> on subsequent turns for 0-SQL skip)
 memory boot
+memory boot --etag <etag>
 
-# Commit an atomic typed claim (rule | decision | pitfall | workflow | fact)
+# Hybrid FTS5 + local ONNX semantic recall packed to a token budget
+memory recall "SQLite cold archive architecture" --budget 600
+memory recall "auth token flow" --scope proj:backend --hist   # include superseded/archived history
+
+# Commit a typed atomic claim (kind: rule | decision | pitfall | workflow | fact)
 memory commit "Use single-file SQLite WAL + yearly cold shards for AI memory." \
   --kind decision --scope proj:memory --tags rust,sqlite
 
-# Hybrid recall packed greedily to 600 tokens
-memory recall "SQLite cold archive architecture" --budget 600
+# Supersede an existing claim ID
+memory commit "Use port 8080 for local API." --kind rule --scope proj:api --sup c_old12345
 
-# E2E encrypted snapshot with GFS rotation (7 daily + 4 weekly + 12 monthly)
+# Batch atomic commit via raw JSON (add / set / inval / restore / l0_set / episode)
+memory commit --json '{"ops":[{"op":"l0_set","slot":"persona","c":"Concise Rust engineer; prefer zero-dependency designs."}]}'
+
+# Engine diagnostics, tamper-evident SHA-256 audit check, and nightly maintenance
+memory ops status
+memory ops verify-audit
+memory ops nightly
+```
+
+### 3. Universal HTTP, MCP Streamable HTTP & OpenAPI 3.1
+
+When running, the single warm daemon automatically serves a loopback HTTP API on `http://127.0.0.1:47321` (auto-sleeps after 30 minutes of idle time, wakes on demand):
+
+- **Health check**: `GET http://127.0.0.1:47321/health`
+- **OpenAPI 3.1 spec**: `GET http://127.0.0.1:47321/openapi.json` (import directly into OpenWebUI, Dify, or ChatGPT Actions)
+- **MCP Streamable HTTP**: `POST http://127.0.0.1:47321/mcp`
+- **REST endpoints**: `POST /v1/boot`, `/v1/recall`, `/v1/commit`, `/v1/ops`
+
+The auto-generated Bearer token and ready-to-use client metadata live in `<data-dir>/http-client-info.json`:
+
+```bash
+curl -s http://127.0.0.1:47321/v1/recall \
+  -H "Authorization: Bearer $(cat <data-dir>/http.token)" \
+  -H "Content-Type: application/json" \
+  -d '{"q":"deployment rules","budget":500}'
+```
+
+### 4. Migrate from Obsidian Vault & On-Demand Human Export
+
+```bash
+# Cleanly distill active notes into brain.db (hard-skips 95_Private, 98_Archive, .obsidian)
+memory import-vault /path/to/your/ObsidianVault
+
+# Export human-readable Markdown or JSONL whenever needed
+memory export --format md --out ./memory-export
+memory export --format jsonl --out ./memory-export.jsonl
+```
+
+### 5. Encrypted Backups, Async Distillation & Self-Upgrade
+
+```bash
+# E2E encrypted snapshot (zstd + Argon2id + ChaCha20-Poly1305) with GFS rotation (7d/4w/12m)
 memory backup --key "$MEMORY_BACKUP_KEY"
+memory restore-snapshot /path/to/snapshot.sbk --key "$MEMORY_BACKUP_KEY"
 
-# Self-upgrade with SHA-256 / Ed25519 verification & Windows-safe hot binary handoff
+# Off-hot-path async LLM distillation of queued L2 episodes (OpenAI / DeepSeek / Ollama / Anthropic / Gemini)
+MEMORY_LLM_PROVIDER=openai MEMORY_LLM_API_KEY="sk-..." MEMORY_LLM_MODEL="gpt-4o-mini" \
+  memory distill --limit 20
+
+# Check or apply signed GitHub Release self-upgrade (Windows-safe running-exe handoff)
+memory upgrade --check
 memory upgrade
 ```
+
+### 6. Environment Variables & Local ONNX Models
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MEMORY_DATA_DIR` | OS local data dir | Directory for `brain.db`, `cold/`, `models/`, `snapshots/` |
+| `MEMORY_MODEL` | `multilingual-e5-small` | Local ONNX embedding model (auto-downloaded once on first use) |
+| `MEMORY_NO_SEMANTIC` | `false` | Set `true` (or pass `--no-semantic`) for pure FTS5 BM25 zero-model mode |
+| `MEMORY_HTTP_PORT` | `47321` | Loopback HTTP / Streamable MCP port |
+| `MEMORY_AGENT` | `cli` | Agent identifier recorded in the SHA-256 audit chain |
+| `MEMORY_BACKUP_KEY` | — | Passphrase for `backup` / `restore-snapshot` |
+| `MEMORY_LLM_PROVIDER` / `MEMORY_LLM_BASE_URL` / `MEMORY_LLM_API_KEY` / `MEMORY_LLM_MODEL` | `openai` | Optional off-hot-path `memory distill` adapter |
+
+**Supported local ONNX models (`--model` / `MEMORY_MODEL`)**:
+`multilingual-e5-small` *(default, 384d)* · `multilingual-e5-base` *(768d)* · `multilingual-e5-large` *(1024d)* · `bge-small-zh-v1.5` *(512d)* · `bge-large-zh-v1.5` *(1024d)* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *(384d)* · `jina-embeddings-v2-base-code` *(768d)*.
 
 ---
 
