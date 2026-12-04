@@ -3,10 +3,14 @@
 //! and 30-minute idle auto-sleep watchdog.
 
 use crate::core::{
-    BUILD_ID, BootReq, CommitReq, MemoryError, OpsReq, RecallReq, Result, sha256_hex,
+    BUILD_ID, BootReq, BootResp, CommitOp, CommitReq, MemoryError, OpsReq, RecallReq, Result,
+    now_unix, sha256_hex,
 };
 use crate::engine::MemoryEngine;
 use crate::northbound::http;
+use crate::scope::detect_git_scope;
+use crate::search::Embedder;
+use crate::southbound::{LlmConfig, run_distill_batch_off_lock};
 #[cfg(not(windows))]
 use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(windows)]
@@ -17,13 +21,15 @@ use interprocess::local_socket::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
 pub const DEFAULT_IDLE_SLEEP_SECS: u64 = 1800; // 30 minutes
+const IDLE_AUTO_DISTILL_SECS: i64 = 45;
+const AUTO_NIGHTLY_INTERVAL_SECS: i64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -31,6 +37,9 @@ pub struct IpcRequest {
     pub agent: String,
     pub method: String,
     pub params: serde_json::Value,
+    /// Caller working directory (injected by CLI / MCP stdio shim / hooks for Git Auto-Scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,22 +126,51 @@ pub fn dispatch_in_process(
     params: serde_json::Value,
     agent: &str,
 ) -> Result<serde_json::Value> {
+    dispatch_in_process_with_cwd(engine, method, params, agent, None)
+}
+
+pub fn dispatch_in_process_with_cwd(
+    engine: &mut MemoryEngine,
+    method: &str,
+    params: serde_json::Value,
+    agent: &str,
+    cwd: Option<&str>,
+) -> Result<serde_json::Value> {
+    let auto_scope = cwd.and_then(|c| detect_git_scope(Path::new(c)));
     match method {
         "mem_boot" => {
-            let req: BootReq = serde_json::from_value(params)
+            let mut req: BootReq = serde_json::from_value(params)
                 .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            if req.scope.is_none() {
+                req.scope = auto_scope;
+            }
             let resp = engine.boot(req)?;
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
         "mem_recall" => {
-            let req: RecallReq = serde_json::from_value(params)
+            let mut req: RecallReq = serde_json::from_value(params)
                 .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            if req.scope.is_none()
+                && req.prefer_scope.is_none()
+                && req.ids.as_ref().map(|v| v.is_empty()).unwrap_or(true)
+            {
+                req.prefer_scope = auto_scope;
+            }
             let resp = engine.recall(req)?;
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
         "mem_commit" => {
-            let req: CommitReq = serde_json::from_value(params)
+            let mut req: CommitReq = serde_json::from_value(params)
                 .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            if let Some(ref sc) = auto_scope {
+                for op in &mut req.ops {
+                    if let CommitOp::Episode { scope, .. } = op {
+                        if scope.is_none() {
+                            *scope = Some(sc.clone());
+                        }
+                    }
+                }
+            }
             let resp = engine.commit(req, agent)?;
             Ok(serde_json::to_value(resp).unwrap_or_default())
         }
@@ -149,6 +187,142 @@ pub fn dispatch_in_process(
             "pid": std::process::id()
         })),
         "__reload" => engine.reload_from_disk(),
+        _ => Err(MemoryError::InvalidArgs(format!(
+            "unknown method: {method}"
+        ))),
+    }
+}
+
+/// Async off-lock dispatcher shared by IPC and HTTP:
+/// 1) Lock-free `mem_boot` ETag fast path (`<0.2ms`, never waits on `engine` mutex)
+/// 2) Off-lock `spawn_blocking` ONNX embedding for `mem_recall` and `mem_commit`
+/// 3) Auto-injects Git Auto-Scope from caller `cwd` when `scope` is omitted.
+pub async fn dispatch_daemon_async(
+    engine: &Arc<Mutex<MemoryEngine>>,
+    embedder: &Arc<dyn Embedder>,
+    boot_etag_snap: &Arc<RwLock<String>>,
+    method: &str,
+    params: serde_json::Value,
+    agent: &str,
+    cwd: Option<&str>,
+) -> Result<serde_json::Value> {
+    let auto_scope = cwd.and_then(|c| detect_git_scope(Path::new(c)));
+
+    match method {
+        "mem_boot" => {
+            let mut req: BootReq = serde_json::from_value(params)
+                .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            // True lock-free ETag short-circuit (<0.2ms even while background reindex/distill runs)
+            if let Some(ref client_etag) = req.etag {
+                if let Ok(cur) = boot_etag_snap.read() {
+                    if client_etag == cur.as_str() {
+                        let resp = BootResp {
+                            u: 1,
+                            e: cur.clone(),
+                            uc: Some(true),
+                            l0: None,
+                            scopes: None,
+                            q: None,
+                        };
+                        return Ok(serde_json::to_value(resp).unwrap_or_default());
+                    }
+                }
+            }
+            if req.scope.is_none() {
+                req.scope = auto_scope;
+            }
+            let guard = engine.lock().await;
+            let resp = guard.boot(req)?;
+            if let Ok(mut snap) = boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        "mem_recall" => {
+            let mut req: RecallReq = serde_json::from_value(params)
+                .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            if req.scope.is_none()
+                && req.prefer_scope.is_none()
+                && req.ids.as_ref().map(|v| v.is_empty()).unwrap_or(true)
+            {
+                req.prefer_scope = auto_scope;
+            }
+            // Off-lock ONNX query encoding so concurrent readers/writers don't stall
+            let precomputed_qvec = if embedder.is_semantic()
+                && req.ids.as_ref().map(|v| v.is_empty()).unwrap_or(true)
+            {
+                if let Some(qtext) = req.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let q_owned = qtext.to_string();
+                    let emb = embedder.clone();
+                    tokio::task::spawn_blocking(move || emb.encode_query(&q_owned))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut guard = engine.lock().await;
+            let resp = guard.recall_with_precomputed(req, precomputed_qvec)?;
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        "mem_commit" => {
+            let mut req: CommitReq = serde_json::from_value(params)
+                .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            if let Some(ref sc) = auto_scope {
+                for op in &mut req.ops {
+                    if let CommitOp::Episode { scope, .. } = op {
+                        if scope.is_none() {
+                            *scope = Some(sc.clone());
+                        }
+                    }
+                }
+            }
+            // Off-lock batched ONNX passage encoding
+            let precomputed = if embedder.is_semantic() {
+                let req_clone = req.clone();
+                let emb = embedder.clone();
+                tokio::task::spawn_blocking(move || {
+                    MemoryEngine::precompute_commit_vecs(emb.as_ref(), &req_clone)
+                })
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let mut guard = engine.lock().await;
+            let resp = guard.commit_with_precomputed(req, agent, precomputed)?;
+            if let Ok(mut snap) = boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        "mem_ops" => {
+            let req: OpsReq = serde_json::from_value(params)
+                .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?;
+            let mut guard = engine.lock().await;
+            let resp = guard.ops(req, agent)?;
+            if let Ok(mut snap) = boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(serde_json::to_value(resp).unwrap_or_default())
+        }
+        "__ping" => Ok(serde_json::json!({
+            "pong": true,
+            "build_id": BUILD_ID,
+            "version": crate::core::VERSION,
+            "pid": std::process::id()
+        })),
+        "__reload" => {
+            let mut guard = engine.lock().await;
+            let res = guard.reload_from_disk()?;
+            if let Ok(mut snap) = boot_etag_snap.write() {
+                *snap = guard.current_boot_etag();
+            }
+            Ok(res)
+        }
         _ => Err(MemoryError::InvalidArgs(format!(
             "unknown method: {method}"
         ))),
@@ -175,6 +349,7 @@ pub async fn send_or_spawn(
             agent: "handoff".to_string(),
             method: "__drain".to_string(),
             params: serde_json::json!({}),
+            cwd: None,
         };
         let _ = try_send_once(data_dir, &drain).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -226,6 +401,7 @@ pub async fn try_ping(data_dir: &Path) -> Result<IpcResponse> {
         agent: "cli".to_string(),
         method: "__ping".to_string(),
         params: serde_json::json!({}),
+        cwd: None,
     };
     try_send_once(data_dir, &req).await
 }
@@ -237,6 +413,7 @@ pub async fn try_drain(data_dir: &Path) -> bool {
         agent: "cli".to_string(),
         method: "__drain".to_string(),
         params: serde_json::json!({}),
+        cwd: None,
     };
     try_send_once(data_dir, &req).await.is_ok()
 }
@@ -248,6 +425,7 @@ pub async fn try_reload(data_dir: &Path) -> bool {
         agent: "cli".to_string(),
         method: "__reload".to_string(),
         params: serde_json::json!({}),
+        cwd: None,
     };
     try_send_once(data_dir, &req)
         .await
@@ -474,15 +652,17 @@ pub async fn run_daemon(
 
     // Background ONNX prewarm so first semantic query runs in ~2ms
     let embedder = engine.embedder.clone();
+    let prewarm_emb = embedder.clone();
     std::thread::Builder::new()
         .name("memory-prewarm".into())
         .spawn(move || {
-            let _ = embedder.prewarm();
+            let _ = prewarm_emb.prewarm();
         })
         .ok();
 
+    let boot_etag_snap = Arc::new(RwLock::new(engine.current_boot_etag()));
     let engine = Arc::new(Mutex::new(engine));
-    let last_active = Arc::new(AtomicI64::new(crate::core::now_unix()));
+    let last_active = Arc::new(AtomicI64::new(now_unix()));
     let shutdown = Arc::new(Notify::new());
 
     // Bind local IPC listener
@@ -504,30 +684,141 @@ pub async fn run_daemon(
     // Optional loopback HTTP server (MCP Streamable HTTP + REST + OpenAPI 3.1)
     if let Some(port) = http_port {
         let http_engine = engine.clone();
+        let http_embedder = embedder.clone();
+        let http_etag = boot_etag_snap.clone();
         let http_active = last_active.clone();
         let http_dir = data_dir.clone();
         let http_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                http::serve_http(http_dir, port, http_engine, http_active, http_shutdown).await
+            if let Err(e) = http::serve_http(
+                http_dir,
+                port,
+                http_engine,
+                http_embedder,
+                http_etag,
+                http_active,
+                http_shutdown,
+            )
+            .await
             {
                 tracing::warn!("HTTP server stopped: {e}");
             }
         });
     }
 
-    // Idle auto-sleep watchdog (0 = disable auto-sleep)
-    if idle_sleep_secs > 0 {
-        let watch_active = last_active.clone();
-        let watch_shutdown = shutdown.clone();
+    // Background 30s maintenance loop:
+    // 1) Flush buffered ACT-R recall hit_count in a single SQLite transaction
+    // 2) Idle auto-distill (off-lock, >=45s idle, exponential backoff on failure)
+    // 3) Daily auto-nightly GC (every 24h when idle >=60s)
+    // 4) Idle auto-sleep watchdog (when idle_sleep_secs > 0)
+    {
+        let bg_engine = engine.clone();
+        let bg_etag = boot_etag_snap.clone();
+        let bg_active = last_active.clone();
+        let bg_shutdown = shutdown.clone();
+        let auto_distill_enabled = std::env::var("MEMORY_AUTO_DISTILL")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
+            let mut distill_backoff_until: i64 = 0;
+            let mut distill_fail_streak: u32 = 0;
+
             loop {
                 interval.tick().await;
-                let idle = crate::core::now_unix() - watch_active.load(Ordering::Relaxed);
-                if idle >= idle_sleep_secs as i64 {
+                let now = now_unix();
+                let idle = now - bg_active.load(Ordering::Relaxed);
+
+                // 1) Periodic batched hit_count flush
+                {
+                    let mut guard = bg_engine.lock().await;
+                    let _ = guard.flush_pending_hits();
+                }
+
+                // 2) Off-lock idle auto-distillation (if LLM endpoint configured)
+                if auto_distill_enabled
+                    && idle >= IDLE_AUTO_DISTILL_SECS
+                    && now >= distill_backoff_until
+                {
+                    if let Some(cfg) = LlmConfig::from_env_optional() {
+                        let has_pending = {
+                            let guard = bg_engine.lock().await;
+                            guard
+                                .store
+                                .conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM episodes WHERE distilled = 0",
+                                    [],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .unwrap_or(0)
+                                > 0
+                        };
+                        if has_pending {
+                            match run_distill_batch_off_lock(
+                                bg_engine.clone(),
+                                bg_etag.clone(),
+                                &cfg,
+                                5,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    distill_fail_streak = 0;
+                                    distill_backoff_until = 0;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("idle auto-distill error: {e}");
+                                    distill_fail_streak = (distill_fail_streak + 1).min(4);
+                                    let wait_s = match distill_fail_streak {
+                                        1 => 60,
+                                        2 => 300,
+                                        3 => 900,
+                                        _ => 1800,
+                                    };
+                                    distill_backoff_until = now + wait_s;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3) Daily 24h auto-nightly maintenance when idle
+                if idle >= 60 {
+                    let should_nightly = {
+                        let guard = bg_engine.lock().await;
+                        let last = guard
+                            .store
+                            .get_kv("last_nightly_at")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        now - last >= AUTO_NIGHTLY_INTERVAL_SECS
+                    };
+                    if should_nightly {
+                        let mut guard = bg_engine.lock().await;
+                        if guard
+                            .ops(
+                                OpsReq {
+                                    act: crate::core::OpsAction::Nightly,
+                                },
+                                "daemon-auto",
+                            )
+                            .is_ok()
+                        {
+                            if let Ok(mut snap) = bg_etag.write() {
+                                *snap = guard.current_boot_etag();
+                            }
+                        }
+                    }
+                }
+
+                // 4) Idle auto-sleep
+                if idle_sleep_secs > 0 && idle >= idle_sleep_secs as i64 {
                     tracing::info!("daemon idle for {idle}s; shutting down cleanly");
-                    watch_shutdown.notify_waiters();
+                    bg_shutdown.notify_waiters();
                     break;
                 }
             }
@@ -545,15 +836,22 @@ pub async fn run_daemon(
             accepted = listener.accept() => {
                 let Ok(stream) = accepted else { continue };
                 let eng = engine.clone();
+                let emb = embedder.clone();
+                let etag = boot_etag_snap.clone();
                 let active = last_active.clone();
                 let sd = shutdown.clone();
                 tokio::spawn(async move {
-                    handle_ipc_client(stream, eng, active, sd).await;
+                    handle_ipc_client(stream, eng, emb, etag, active, sd).await;
                 });
             }
         }
     }
 
+    // Flush any pending in-memory ACT-R hits before daemon exits cleanly
+    {
+        let mut guard = engine.lock().await;
+        let _ = guard.flush_pending_hits();
+    }
     cleanup_stale_socket(&data_dir);
     Ok(())
 }
@@ -561,6 +859,8 @@ pub async fn run_daemon(
 async fn handle_ipc_client(
     stream: Stream,
     engine: Arc<Mutex<MemoryEngine>>,
+    embedder: Arc<dyn Embedder>,
+    boot_etag_snap: Arc<RwLock<String>>,
     last_active: Arc<AtomicI64>,
     shutdown: Arc<Notify>,
 ) {
@@ -570,7 +870,7 @@ async fn handle_ipc_client(
         if line.trim().is_empty() {
             continue;
         }
-        last_active.store(crate::core::now_unix(), Ordering::Relaxed);
+        last_active.store(now_unix(), Ordering::Relaxed);
         let req: IpcRequest = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -586,6 +886,10 @@ async fn handle_ipc_client(
         };
 
         if req.method == "__drain" {
+            {
+                let mut guard = engine.lock().await;
+                let _ = guard.flush_pending_hits();
+            }
             let ok_resp = IpcResponse {
                 ok: true,
                 build_id: BUILD_ID.to_string(),
@@ -597,22 +901,29 @@ async fn handle_ipc_client(
             break;
         }
 
-        let reply = {
-            let mut guard = engine.lock().await;
-            match dispatch_in_process(&mut guard, &req.method, req.params, &req.agent) {
-                Ok(data) => IpcResponse {
-                    ok: true,
-                    build_id: BUILD_ID.to_string(),
-                    data: Some(data),
-                    error: None,
-                },
-                Err(err) => IpcResponse {
-                    ok: false,
-                    build_id: BUILD_ID.to_string(),
-                    data: None,
-                    error: Some(err.to_wire_json()),
-                },
-            }
+        let reply = match dispatch_daemon_async(
+            &engine,
+            &embedder,
+            &boot_etag_snap,
+            &req.method,
+            req.params,
+            &req.agent,
+            req.cwd.as_deref(),
+        )
+        .await
+        {
+            Ok(data) => IpcResponse {
+                ok: true,
+                build_id: BUILD_ID.to_string(),
+                data: Some(data),
+                error: None,
+            },
+            Err(err) => IpcResponse {
+                ok: false,
+                build_id: BUILD_ID.to_string(),
+                data: None,
+                error: Some(err.to_wire_json()),
+            },
         };
         if write_ipc_reply(&mut writer, &reply).await.is_err() {
             break;

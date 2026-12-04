@@ -4,7 +4,7 @@
 
 **Human notes are written in prose and folders. AI memory shouldn't be.**
 
-[![Version](https://img.shields.io/badge/version-v0.2.1-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_Deep_Primitives-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -100,22 +100,31 @@ cd memory
 cargo build --release
 ```
 
-### 2. Connect All Your AI Clients in 1 Command (Auto-Routing MCP + CLI)
+### 2. Connect All Your AI Clients in 1 Command (Auto-Routing MCP + CLI + Lifecycle Hooks)
 
 ```bash
-# Auto mode (Recommended): picks the optimal mode per client based on capabilities & PATH
-#   Antigravity / Cursor -> hybrid (MCP hot path + CLI batch/fallback)
-#   Claude Code / Codex / ZCode -> cli (0 MCP schema tokens, native SKILL/AGENTS)
+# Auto mode (Recommended): picks the optimal mode per client & installs fail-open native lifecycle hooks
+#   Antigravity / Cursor -> hybrid (MCP hot path + CLI batch/fallback) + SessionStart/Stop hooks
+#   Claude Code -> cli (0 MCP schema tokens) + SessionStart/PreCompact/Stop hooks
+#   Codex / ZCode -> cli (0 MCP schema tokens, Git Auto-Scope)
 #   Windsurf / non-PATH -> mcp
-memory connect --target all --mode auto
+memory connect --target all --mode auto --hooks auto
 
-# Or force a single explicit mode (`mcp` | `cli` | `hybrid`)
-memory connect --target all --mode mcp
-memory connect --target all --mode cli
-memory connect --target claude --target cursor --target codex --target antigravity --target zcode --mode hybrid
+# Disable lifecycle hooks cleanly without touching third-party hooks
+memory connect --target all --mode auto --hooks off
+
+# Inspect health, Git Auto-Scope, installed hooks, vector coverage, and active conflicts
+memory doctor --format pretty
+memory ops conflicts
 ```
 
-Restart your AI client(s) once — your chosen mode is persisted in `connect-state.json` so `memory upgrade` never overwrites it.
+### ✨ New in `v0.3.0` — Active Memory Intelligence
+- **Zero-Subprocess Git Auto-Scope & Dual-Tier Fusion**: Resolves `.git` (including linked worktrees) & `.memory-scope` in `<0.1ms` with zero `git` subprocesses. Omitted-scope recalls soft-boost current `proj:<repo>` (`1.35x`) + `global` (`1.10x`) without blinding cross-project memory; explicit `--scope proj:<repo>` fuses `proj:<repo>` + `global` (`--strict-scope` or `=proj:<repo>` for strict isolation); `path:<glob>` tags boost active file matches (`1.30x`).
+- **Two-Stage Conflict-Aware Closed-Loop Distill + Daemon Scheduler**: `episodes` record `scope_hint` & `source_ref` (Schema v2); gray-zone candidates (`0.80 <= cos < 0.985`) are batch-adjudicated (`NOOP` / `SUPERSEDE` / `CONTRADICT` / `COEXIST`) with a **Human Rule Protection Guardrail** (never silently overwrites human-authored `rule`s). The warm daemon runs off-lock idle auto-distillation (`>=45s`) & 24h auto-nightly GC automatically.
+- **Native Fail-Open Lifecycle Hooks (`memory hook <client> <event>`)**: Zero-dependency Rust subcommand (`<=1.5s` hard timeout, privacy redline & secret redaction, 32 KB incremental transcript cursors) for Antigravity, Claude Code, and Cursor.
+- **Concurrency & Self-Upgrade Hardening**: Lock-free `boot_etag` (`<0.2ms`), off-lock batched ONNX embedding, zero-alloc Top-K + 128-entry Query LRU, transactional deferred `hit_count` flush, and rate-limit-free GitHub Release redirect fallback in `memory upgrade`.
+
+Restart your AI client(s) once — your chosen mode and hooks state are persisted in `connect-state.json` so `memory upgrade` never overwrites them.
 
 ---
 

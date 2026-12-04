@@ -4,7 +4,7 @@
 
 **人类的笔记需要散文与文件夹，但 AI 的长期记忆不需要。**
 
-[![Version](https://img.shields.io/badge/version-v0.2.1-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.3.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_个深模块原语-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -100,22 +100,31 @@ cd memory
 cargo build --release
 ```
 
-### 2. 一键接入所有 AI 客户端（智能按需分流 MCP + CLI）
+### 2. 一键接入所有 AI 客户端（智能分流 MCP + CLI + 原生生命周期 Hooks）
 
 ```bash
-# 自动模式（推荐）：按客户端特性与 PATH 状态自动分配最优模式
-#   Antigravity / Cursor -> hybrid（MCP 热路径 + CLI 批量/故障降级）
-#   Claude Code / Codex / ZCode -> cli（0 MCP Schema Token，自动清旧 MCP 并写原生 SKILL/AGENTS）
+# 自动模式（推荐）：按客户端特性自动分配最优模式，并无损挂载原生 Fail-Open 生命周期 Hooks
+#   Antigravity / Cursor -> hybrid（MCP 热路径 + CLI 批量/降级）+ SessionStart/Stop 自动注入与捕获
+#   Claude Code -> cli（0 MCP Schema Token）+ SessionStart/PreCompact/Stop Hooks
+#   Codex / ZCode -> cli（0 MCP Schema Token，支持 Git Auto-Scope）
 #   Windsurf / 未入 PATH -> mcp
-memory connect --target all --mode auto
+memory connect --target all --mode auto --hooks auto
 
-# 或显式指定统一模式（`mcp` | `cli` | `hybrid`）
-memory connect --target all --mode mcp
-memory connect --target all --mode cli
-memory connect --target antigravity --target zcode --target codex --target claude --target cursor --mode hybrid
+# 随时安全关闭 Hooks（绝不破坏原有第三方 hooks.json / settings.json 配置）
+memory connect --target all --mode auto --hooks off
+
+# 一键体检（含 Git Auto-Scope、Hooks 状态、向量覆盖率与活跃冲突数）
+memory doctor --format pretty
+memory ops conflicts
 ```
 
-接入完成后**重启对应 AI 客户端**即可生效；所选模式会持久化在 `connect-state.json`，后续执行 `memory upgrade` 不会覆盖你的模式。
+### ✨ `v0.3.0` 智能跃迁亮点
+- **零子进程 Git Auto-Scope 与双层融合检索**：`<0.1ms` 纯 Rust 解析 `.git`（兼容 Worktree）与 `.memory-scope`。未指定 `--scope` 召回时自动对当前项目域（`1.35x`）与 `global`（`1.10x`）做软亲和度置顶且不屏蔽跨项目记忆；显式 `--scope proj:<repo>` 自动融合 `proj:<repo>` + `global`（加 `--strict-scope` 或 `=proj:<repo>` 严格隔离）；支持 `path:<glob>` 标签按当前文件加权（`1.30x`）。
+- **两阶段冲突感知闭环蒸馏 + 守护进程后台自调度**：Schema 升级至 `v2` 记录 `scope_hint` 与 `source_ref` 防重入；灰区候选（`0.80 <= cos < 0.985`）经批量裁决输出 `NOOP / SUPERSEDE / CONTRADICT / COEXIST`，内置**人工 `rule` 保护护栏**（永不静默覆盖人工规则）；守护进程空闲自动执行锁外蒸馏（`>=45s`）与 24h 夜间维护。
+- **跨客户端原生 Fail-Open Hooks（`memory hook`）**：单二进制原生实现（`<=1.5s` 硬超时兜底、隐私红线拦截 + 凭据脱敏、32 KB 增量日志游标），支持 Antigravity、Claude Code 与 Cursor 开局自动注入（`<=280 tokens`）与会话结束静默沉淀。
+- **引擎并发与自升级加固**：无锁 `boot_etag`（`<0.2ms`）、锁外批量 ONNX 编码、零堆分配 Top-K + 128 槽 Query LRU、`hit_count` 事务延迟批刷，以及 `memory upgrade` 免配额重定向降级与 Token 支持。
+
+接入完成后**重启对应 AI 客户端**即可生效；所选模式与 Hooks 状态会持久化在 `connect-state.json`，后续执行 `memory upgrade` 不会覆盖你的配置。
 
 ---
 

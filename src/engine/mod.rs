@@ -7,7 +7,8 @@ use crate::core::{
     RecallResp, Result, VERSION, estimate_tokens, gen_batch_id, gen_claim_id, now_unix,
     short_version,
 };
-use crate::search::{Embedder, VectorPool, f32_to_f16_bytes, scope_matches};
+use crate::scope::{ScopeTier, evaluate_scope_tier, parse_scope_filter, path_tag_boost};
+use crate::search::{Embedder, VectorPool, f32_to_f16_bytes};
 use crate::store::{Store, StoredClaim};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,13 @@ pub struct MemoryEngine {
     pub pool: VectorPool,
     boot_etag: String,
     generation: i64,
+    pending_hits: HashMap<String, (u32, i64)>,
+}
+
+impl Drop for MemoryEngine {
+    fn drop(&mut self) {
+        let _ = self.flush_pending_hits();
+    }
 }
 
 impl MemoryEngine {
@@ -40,7 +48,32 @@ impl MemoryEngine {
             pool,
             boot_etag,
             generation,
+            pending_hits: HashMap::new(),
         })
+    }
+
+    pub fn current_boot_etag(&self) -> String {
+        self.boot_etag.clone()
+    }
+
+    /// Flush accumulated in-memory ACT-R recall hits to SQLite in a single transaction.
+    pub fn flush_pending_hits(&mut self) -> Result<usize> {
+        if self.pending_hits.is_empty() {
+            return Ok(0);
+        }
+        let drained = std::mem::take(&mut self.pending_hits);
+        match self.store.batch_flush_hits(&drained) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                // Re-queue on transient error so hits aren't lost
+                for (k, (cnt, ts)) in drained {
+                    let entry = self.pending_hits.entry(k).or_insert((0, ts));
+                    entry.0 = entry.0.saturating_add(cnt);
+                    entry.1 = entry.1.max(ts);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn refresh_etag(&mut self) -> Result<()> {
@@ -52,6 +85,7 @@ impl MemoryEngine {
     /// Reload in-memory generation, boot ETag, and contiguous f16 VectorPool from disk
     /// (used by IPC `__reload` after out-of-process `distill` or `import-vault`).
     pub fn reload_from_disk(&mut self) -> Result<serde_json::Value> {
+        let _ = self.flush_pending_hits();
         self.generation = self.store.generation()?;
         self.pool = VectorPool::load_from_store(
             &self.store,
@@ -174,7 +208,10 @@ impl MemoryEngine {
         let l0 = self.store.load_l0_blocks()?;
         let mut scopes = self.store.load_scope_counts(now)?;
         if let Some(ref pref) = req.scope {
-            scopes.retain(|s, _| s == "global" || scope_matches(s, pref));
+            let (clean, strict) = parse_scope_filter(Some(pref), false);
+            scopes.retain(|s, _| {
+                s == "global" || evaluate_scope_tier(s, clean.as_deref(), strict).is_match()
+            });
         }
         let q = self.store.queue_count()?;
         Ok(BootResp {
@@ -187,8 +224,17 @@ impl MemoryEngine {
         })
     }
 
-    /// 2) `mem_recall`: Two-phase FTS5 + SIMD f16 RRF + ACT-R utility + 1-hop graph + greedy token packer.
+    /// 2) `mem_recall`: Two-phase FTS5 + SIMD f16 RRF + Dual-Tier scope fusion + ACT-R utility + 1-hop graph + greedy token packer.
     pub fn recall(&mut self, req: RecallReq) -> Result<RecallResp> {
+        self.recall_with_precomputed(req, None)
+    }
+
+    /// Same as `recall`, accepting an off-lock precomputed query vector from the warm daemon.
+    pub fn recall_with_precomputed(
+        &mut self,
+        req: RecallReq,
+        precomputed_qvec: Option<Vec<f32>>,
+    ) -> Result<RecallResp> {
         let now = now_unix();
         let budget = req
             .budget
@@ -196,6 +242,8 @@ impl MemoryEngine {
             .clamp(50, MAX_BUDGET_TOKENS);
         let hist = req.hist.unwrap_or(false);
         let hop = req.hop.unwrap_or(1).min(1);
+        let (scope_filter, strict_scope) =
+            parse_scope_filter(req.scope.as_deref(), req.strict_scope.unwrap_or(false));
 
         // Direct ID lookup fast path
         if let Some(ref ids) = req.ids {
@@ -219,29 +267,64 @@ impl MemoryEngine {
 
         // Filter-only structured query when no text query is supplied
         if query_text.is_empty() {
-            let mut stmt = self.store.conn.prepare(
-                "SELECT rowid FROM claims
-                 WHERE (?1 = 1 OR (invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)))
-                 ORDER BY kind ASC, updated_at DESC
-                 LIMIT 200",
-            )?;
-            let rowids: Vec<i64> = stmt
-                .query_map(params![if hist { 1i64 } else { 0i64 }, now], |r| r.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+            let rowids: Vec<i64> = {
+                let mut stmt = self.store.conn.prepare(
+                    "SELECT rowid FROM claims
+                     WHERE (?1 = 1 OR (invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)))
+                     ORDER BY kind ASC, updated_at DESC
+                     LIMIT 200",
+                )?;
+                stmt.query_map(params![if hist { 1i64 } else { 0i64 }, now], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
             let raw_claims = self.store.fetch_claims_by_rowids(&rowids)?;
-            let filtered = filter_claims(raw_claims, &req, &superseded, hist, now);
+            let mut filtered = filter_claims(
+                raw_claims,
+                &req,
+                scope_filter.as_deref(),
+                strict_scope,
+                &superseded,
+                hist,
+                now,
+            );
+            // Primary project scope ranks ahead of global fallback on structured filter-only queries
+            let rank_scope = scope_filter.as_deref().or(req.prefer_scope.as_deref());
+            if rank_scope.is_some() {
+                filtered.sort_by(|a, b| {
+                    let ta = evaluate_scope_tier(&a.scope, rank_scope, strict_scope);
+                    let tb = evaluate_scope_tier(&b.scope, rank_scope, strict_scope);
+                    let rank_of = |t: ScopeTier| match t {
+                        ScopeTier::Primary => 0,
+                        ScopeTier::GlobalFallback => 1,
+                        ScopeTier::Unfiltered => 1,
+                        ScopeTier::NoMatch => 2,
+                    };
+                    rank_of(ta)
+                        .cmp(&rank_of(tb))
+                        .then_with(|| a.kind.to_i64().cmp(&b.kind.to_i64()))
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+            }
             return self.pack_hits(filtered, None, budget, hist, now);
         }
 
         // Phase 1: Two-channel rank retrieval WITHOUT fetching claim bodies
         let lex_hits = self.store.fts_top_rowids(query_text, 100)?;
         let sem_hits = if self.embedder.is_semantic() && !self.pool.is_empty() {
-            match self.embedder.encode_query(query_text) {
-                Ok(qvec) if !qvec.is_empty() => {
-                    self.pool.search_top_k(&qvec, 100, req.scope.as_deref())
-                }
-                _ => Vec::new(),
+            let qvec_opt = match precomputed_qvec {
+                Some(v) if !v.is_empty() => Some(v),
+                _ => self
+                    .embedder
+                    .encode_query(query_text)
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            };
+            if let Some(qvec) = qvec_opt {
+                self.pool
+                    .search_top_k_scoped(&qvec, 100, scope_filter.as_deref(), strict_scope)
+            } else {
+                Vec::new()
             }
         } else {
             Vec::new()
@@ -274,21 +357,52 @@ impl MemoryEngine {
         let score_map: HashMap<i64, f32> = ranked_rowids.into_iter().collect();
 
         let raw_claims = self.store.fetch_claims_by_rowids(&fetch_ids)?;
-        let mut filtered = filter_claims(raw_claims, &req, &superseded, hist, now);
+        let mut filtered = filter_claims(
+            raw_claims,
+            &req,
+            scope_filter.as_deref(),
+            strict_scope,
+            &superseded,
+            hist,
+            now,
+        );
 
-        // Apply kind priority & ACT-R hit/decay utility multiplier
+        // Apply kind priority, Dual-Tier scope affinity, path:<glob> boost & ACT-R hit/decay multiplier
         let mut final_scores: HashMap<String, f32> = HashMap::with_capacity(filtered.len());
         for c in &filtered {
             let base = score_map.get(&c.rowid).copied().unwrap_or(0.0);
             let age_days = ((now - c.updated_at).max(0) as f32) / 86_400.0;
-            let hit_boost = 1.0 + 0.08 * (1.0 + c.hit_count as f32).ln();
+            let pending_extra = self
+                .pending_hits
+                .get(&c.id)
+                .map(|(n, _)| *n as i64)
+                .unwrap_or(0);
+            let hit_boost = 1.0 + 0.08 * (1.0 + (c.hit_count + pending_extra) as f32).ln();
             let decay = if c.kind.immune_to_decay() {
                 1.0
             } else {
                 (1.0 - 0.002 * age_days).clamp(0.65, 1.0)
             };
-            let sc =
-                base * c.kind.retrieval_boost() * hit_boost * decay * c.confidence.clamp(0.2, 1.0);
+            let tier_boost = if scope_filter.is_some() {
+                evaluate_scope_tier(&c.scope, scope_filter.as_deref(), strict_scope).boost()
+            } else if let Some(ref pref) = req.prefer_scope {
+                match evaluate_scope_tier(&c.scope, Some(pref.as_str()), false) {
+                    ScopeTier::Primary => 1.35,
+                    ScopeTier::GlobalFallback => 1.10,
+                    ScopeTier::Unfiltered => 1.0,
+                    ScopeTier::NoMatch => 0.85,
+                }
+            } else {
+                1.0
+            };
+            let path_boost = path_tag_boost(&c.tags, query_text, req.files.as_deref());
+            let sc = base
+                * c.kind.retrieval_boost()
+                * tier_boost
+                * path_boost
+                * hit_boost
+                * decay
+                * c.confidence.clamp(0.2, 1.0);
             final_scores.insert(c.id.clone(), sc);
         }
 
@@ -307,6 +421,8 @@ impl MemoryEngine {
                 let neighbors = filter_claims(
                     self.store.fetch_claims_by_rowids(&neighbor_rowids)?,
                     &req,
+                    scope_filter.as_deref(),
+                    strict_scope,
                     &superseded,
                     hist,
                     now,
@@ -324,7 +440,7 @@ impl MemoryEngine {
     }
 
     fn pack_hits(
-        &self,
+        &mut self,
         candidates: Vec<StoredClaim>,
         scores: Option<&HashMap<String, f32>>,
         budget: u32,
@@ -348,15 +464,12 @@ impl MemoryEngine {
         let ids: Vec<String> = packed.iter().map(|c| c.id.clone()).collect();
         let mut edges_map = self.store.load_edges_for_ids(&ids)?;
 
-        // Update ACT-R hit_count / last_hit_at in one lightweight write without bumping ETag
-        if !ids.is_empty() {
-            if let Ok(mut stmt) = self.store.conn.prepare(
-                "UPDATE claims SET hit_count = hit_count + 1, last_hit_at = ?1 WHERE id = ?2",
-            ) {
-                for id in &ids {
-                    let _ = stmt.execute(params![now, id]);
-                }
-            }
+        // Accumulate ACT-R hit_count in memory (flushed in one transaction periodically & on shutdown)
+        // so hot-path recall stays 100% read-only with zero SQLite write amplification.
+        for id in &ids {
+            let entry = self.pending_hits.entry(id.clone()).or_insert((0, now));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.max(now);
         }
 
         let hits = packed
@@ -391,6 +504,47 @@ impl MemoryEngine {
 
     /// 3) `mem_commit`: Single-transaction atomic batch writes with real-time near-dup gate.
     pub fn commit(&mut self, req: CommitReq, agent: &str) -> Result<CommitResp> {
+        self.commit_with_precomputed(req, agent, None)
+    }
+
+    /// Batch-embed all text ops for a `CommitReq` outside the engine lock.
+    pub fn precompute_commit_vecs(
+        embedder: &dyn Embedder,
+        req: &CommitReq,
+    ) -> Vec<Option<Vec<f32>>> {
+        let mut out = vec![None; req.ops.len()];
+        if !embedder.is_semantic() {
+            return out;
+        }
+        let mut indices = Vec::new();
+        let mut texts = Vec::new();
+        for (idx, op) in req.ops.iter().enumerate() {
+            let maybe_text = match op {
+                CommitOp::Add { c, .. } => Some(c.as_str()),
+                CommitOp::Set { c: Some(text), .. } => Some(text.as_str()),
+                _ => None,
+            };
+            if let Some(t) = maybe_text {
+                indices.push(idx);
+                texts.push(t.to_string());
+            }
+        }
+        if !texts.is_empty() {
+            if let Ok(vecs) = embedder.encode_passages(&texts) {
+                for (idx, v) in indices.into_iter().zip(vecs) {
+                    out[idx] = Some(v);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn commit_with_precomputed(
+        &mut self,
+        req: CommitReq,
+        agent: &str,
+        precomputed: Option<Vec<Option<Vec<f32>>>>,
+    ) -> Result<CommitResp> {
         if req.ops.is_empty() {
             return Err(MemoryError::InvalidArgs("ops must not be empty".into()));
         }
@@ -398,21 +552,11 @@ impl MemoryEngine {
         let mut results = Vec::with_capacity(req.ops.len());
         let mut warnings = Vec::new();
 
-        // Precompute embeddings before opening SQLite write transaction so ONNX never holds DB lock.
-        let mut precomputed_vecs: Vec<Option<Vec<f32>>> = Vec::with_capacity(req.ops.len());
-        for op in &req.ops {
-            let maybe_text = match op {
-                CommitOp::Add { c, .. } => Some(c.as_str()),
-                CommitOp::Set { c: Some(text), .. } => Some(text.as_str()),
-                _ => None,
-            };
-            if let (Some(text), true) = (maybe_text, self.embedder.is_semantic()) {
-                let v = self.embedder.encode_passage(text).ok();
-                precomputed_vecs.push(v);
-            } else {
-                precomputed_vecs.push(None);
-            }
-        }
+        // Batch-precompute embeddings before opening SQLite write transaction so ONNX never holds DB lock.
+        let precomputed_vecs = match precomputed {
+            Some(v) if v.len() == req.ops.len() => v,
+            _ => Self::precompute_commit_vecs(self.embedder.as_ref(), &req),
+        };
 
         // Track pool mutations to apply ONLY after SQLite transaction commits cleanly.
         enum PoolDelta {
@@ -600,10 +744,17 @@ impl MemoryEngine {
                             )?;
                         }
                         for target in rel {
-                            tx.execute(
-                                "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
-                                params![id, EdgeRel::RelatesTo.to_i64(), target, now],
-                            )?;
+                            if let Some(con_id) = target.strip_prefix("con:") {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                                    params![id, EdgeRel::Contradicts.to_i64(), con_id, now],
+                                )?;
+                            } else {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                                    params![id, EdgeRel::RelatesTo.to_i64(), target, now],
+                                )?;
+                            }
                         }
 
                         Store::append_audit_in_tx(&tx, agent, "add", &id, true, None)?;
@@ -881,13 +1032,40 @@ impl MemoryEngine {
                             batch: None,
                         });
                     }
-                    CommitOp::Episode { raw } => {
-                        let eid = format!("ep_{}", &gen_claim_id()[2..]);
+                    CommitOp::Episode { raw, scope, source } => {
+                        let scope_hint = scope
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("global");
+                        let source_ref = source.as_deref().map(str::trim).filter(|s| !s.is_empty());
                         let ver = short_version(raw);
+
+                        if let Some(sref) = source_ref {
+                            let existing: Option<String> = tx
+                                .query_row(
+                                    "SELECT id FROM episodes WHERE source_ref = ?1 LIMIT 1",
+                                    params![sref],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if let Some(eid) = existing {
+                                results.push(CommitItemResult {
+                                    op: "episode".into(),
+                                    i: eid,
+                                    v: ver,
+                                    dedup: Some(true),
+                                    batch: None,
+                                });
+                                continue;
+                            }
+                        }
+
+                        let eid = format!("ep_{}", &gen_claim_id()[2..]);
                         tx.execute(
-                            "INSERT INTO episodes(id, agent, raw_context, distilled, created_at)
-                             VALUES(?1, ?2, ?3, 0, ?4)",
-                            params![eid, agent, raw, now],
+                            "INSERT INTO episodes(id, agent, raw_context, distilled, created_at, scope_hint, source_ref)
+                             VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
+                            params![eid, agent, raw, now, scope_hint, source_ref],
                         )?;
                         Store::append_audit_in_tx(&tx, agent, "episode", &eid, true, None)?;
                         results.push(CommitItemResult {
@@ -1022,7 +1200,7 @@ impl MemoryEngine {
             }
             OpsAction::Queue => {
                 let mut stmt = self.store.conn.prepare(
-                    "SELECT id, agent, substr(raw_context, 1, 160), created_at
+                    "SELECT id, agent, scope_hint, source_ref, substr(raw_context, 1, 160), created_at
                      FROM episodes WHERE distilled = 0 ORDER BY created_at ASC LIMIT 50",
                 )?;
                 let eps: Vec<serde_json::Value> = stmt
@@ -1030,8 +1208,10 @@ impl MemoryEngine {
                         Ok(serde_json::json!({
                             "id": r.get::<_, String>(0)?,
                             "agent": r.get::<_, String>(1)?,
-                            "preview": r.get::<_, String>(2)?,
-                            "at": r.get::<_, i64>(3)?
+                            "scope": r.get::<_, String>(2)?,
+                            "source": r.get::<_, Option<String>>(3)?,
+                            "preview": r.get::<_, String>(4)?,
+                            "at": r.get::<_, i64>(5)?
                         }))
                     })?
                     .filter_map(|r| r.ok())
@@ -1064,7 +1244,11 @@ impl MemoryEngine {
                 serde_json::json!({ "ok": ok, "records": count, "first_bad_seq": bad_seq })
             }
             OpsAction::Nightly => {
+                let _ = self.flush_pending_hits();
                 let rep = self.store.run_nightly_maintenance(agent)?;
+                let _ = self
+                    .store
+                    .set_kv("last_nightly_at", &now_unix().to_string());
                 if rep.evicted_to_cold > 0 || rep.expired_marked > 0 || rep.decayed_archived > 0 {
                     self.pool = VectorPool::load_from_store(
                         &self.store,
@@ -1083,8 +1267,98 @@ impl MemoryEngine {
             }
             OpsAction::Reindex => self.reindex_vectors(false)?,
             OpsAction::ReindexAll => self.reindex_vectors(true)?,
+            OpsAction::Conflicts => self.scan_conflicts(40)?,
         };
         Ok(OpsResp { act: req.act, data })
+    }
+
+    /// Scan both explicit active `EdgeRel::Contradicts` pairs and unlinked high-cosine (`0.86..0.985`)
+    /// active same-scope claim pairs for user/agent conflict resolution.
+    pub fn scan_conflicts(&self, limit: usize) -> Result<serde_json::Value> {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut items: Vec<serde_json::Value> = Vec::new();
+
+        let canon = |a: &str, b: &str| {
+            if a <= b {
+                (a.to_string(), b.to_string())
+            } else {
+                (b.to_string(), a.to_string())
+            }
+        };
+
+        // 1. Explicit active Contradicts edges
+        for (src, dst) in self.store.load_active_contradiction_pairs(limit)? {
+            let key = canon(&src, &dst);
+            if !seen.insert(key) {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (
+                self.store.get_claim_by_id(&src)?,
+                self.store.get_claim_by_id(&dst)?,
+            ) {
+                items.push(serde_json::json!({
+                    "explicit": true,
+                    "scope": a.scope,
+                    "cos": serde_json::Value::Null,
+                    "a_id": a.id,
+                    "a_ver": a.version,
+                    "a_kind": a.kind.as_str(),
+                    "a_claim": a.claim,
+                    "b_id": b.id,
+                    "b_ver": b.version,
+                    "b_kind": b.kind.as_str(),
+                    "b_claim": b.claim,
+                }));
+            }
+        }
+
+        // 2. Unlinked same-scope active vector near-conflict pairs (0.86 <= cos < 0.985)
+        let remaining = limit.saturating_sub(items.len());
+        if remaining > 0 {
+            let near_pairs = self.pool.find_near_conflict_pairs(
+                WARN_COS_THRESHOLD,
+                DEDUP_COS_THRESHOLD,
+                remaining * 2,
+            );
+            for (aid, bid, scope, cos) in near_pairs {
+                if items.len() >= limit {
+                    break;
+                }
+                let key = canon(&aid, &bid);
+                if !seen.insert(key) {
+                    continue;
+                }
+                if self.store.has_any_edge_between(&aid, &bid)? {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (
+                    self.store.get_claim_by_id(&aid)?,
+                    self.store.get_claim_by_id(&bid)?,
+                ) {
+                    if a.invalidated_at.is_some() || b.invalidated_at.is_some() {
+                        continue;
+                    }
+                    items.push(serde_json::json!({
+                        "explicit": false,
+                        "scope": scope,
+                        "cos": (cos * 1000.0).round() / 1000.0,
+                        "a_id": a.id,
+                        "a_ver": a.version,
+                        "a_kind": a.kind.as_str(),
+                        "a_claim": a.claim,
+                        "b_id": b.id,
+                        "b_ver": b.version,
+                        "b_kind": b.kind.as_str(),
+                        "b_claim": b.claim,
+                    }));
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "count": items.len(),
+            "conflicts": items
+        }))
     }
 }
 
@@ -1103,6 +1377,8 @@ fn compute_boot_etag(store: &Store, generation: i64) -> Result<String> {
 fn filter_claims(
     claims: Vec<StoredClaim>,
     req: &RecallReq,
+    scope_filter: Option<&str>,
+    strict_scope: bool,
     superseded: &HashSet<String>,
     hist: bool,
     now: i64,
@@ -1123,10 +1399,10 @@ fn filter_claims(
                     return false;
                 }
             }
-            if let Some(ref scope_filter) = req.scope {
-                if !scope_matches(&c.scope, scope_filter) {
-                    return false;
-                }
+            if scope_filter.is_some()
+                && !evaluate_scope_tier(&c.scope, scope_filter, strict_scope).is_match()
+            {
+                return false;
             }
             if let Some(ref kinds) = req.kinds {
                 if !kinds.is_empty() && !kinds.contains(&c.kind) {

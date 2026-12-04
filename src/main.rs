@@ -14,9 +14,12 @@ use memory::ipc::{
     spawn_daemon_detached, try_drain, try_ping, try_reload,
 };
 use memory::northbound::connector::{
-    ConnectMode, connect_clients_with_mode, is_binary_in_path, load_connect_state,
+    ConnectMode, HooksMode, connect_clients_with_options, inspect_installed_hooks,
+    is_binary_in_path, load_connect_state,
 };
+use memory::northbound::hooks::handle_hook_event;
 use memory::northbound::mcp::run_mcp_stdio;
+use memory::scope::{detect_git_scope, load_active_data_dir_pointer};
 use memory::search::build_embedder;
 use memory::southbound::{LlmConfig, run_distill_batch};
 use memory::store::Store;
@@ -128,9 +131,12 @@ enum Commands {
         etag: Option<String>,
         #[arg(long)]
         scope: Option<String>,
+        /// Disable automatic Git repository scope detection from cwd
+        #[arg(long, default_value_t = false)]
+        no_auto_scope: bool,
     },
 
-    /// Hybrid FTS5 + local ONNX recall packed to token budget
+    /// Hybrid FTS5 + local ONNX recall packed to token budget (Dual-Tier proj+global fusion by default)
     Recall {
         /// Free-text query (omit for structured filter-only query)
         query: Option<String>,
@@ -142,6 +148,9 @@ enum Commands {
         /// Filter requiring all listed tags (repeatable or comma-separated)
         #[arg(long, value_delimiter = ',')]
         tag: Vec<String>,
+        /// Active file path(s) to boost matching `path:<glob>` claims
+        #[arg(long, value_delimiter = ',')]
+        file_ctx: Vec<String>,
         #[arg(long, default_value_t = 800)]
         budget: u32,
         /// Graph expansion hops (`0` or `1`, default `1`)
@@ -149,6 +158,12 @@ enum Commands {
         hop: Option<u8>,
         #[arg(long, default_value_t = false)]
         hist: bool,
+        /// Strict scope isolation (disable automatic `global` fallback alongside `proj:*`)
+        #[arg(long, default_value_t = false)]
+        strict_scope: bool,
+        /// Disable automatic Git repository scope detection from cwd
+        #[arg(long, default_value_t = false)]
+        no_auto_scope: bool,
     },
 
     /// Direct lookup of one or more claims by compact ID (`c_xxxxxxxx`)
@@ -169,8 +184,12 @@ enum Commands {
         file: Option<PathBuf>,
         #[arg(long, default_value = "fact")]
         kind: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
+        /// Explicit scope (defaults to auto-detected `proj:<repo>` in Git repos, else `global`)
+        #[arg(long)]
+        scope: Option<String>,
+        /// Disable automatic Git repository scope detection (defaults to `global`)
+        #[arg(long, default_value_t = false)]
+        no_auto_scope: bool,
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
         #[arg(long, value_delimiter = ',')]
@@ -237,21 +256,35 @@ enum Commands {
         stdin: bool,
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Optional scope hint (defaults to auto-detected `proj:<repo>` in Git repos)
+        #[arg(long)]
+        scope: Option<String>,
+        /// Optional idempotency source reference
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_auto_scope: bool,
     },
 
-    /// Engine ops: status | queue | batches | verify-audit | nightly | reindex | reindex-all
+    /// Native fail-open client lifecycle hook entrypoint (`antigravity|claude|cursor`, `session-start|pre-compact|stop`)
+    Hook { client: String, event: String },
+
+    /// Engine ops: status | queue | batches | verify-audit | nightly | reindex | reindex-all | conflicts
     Ops { action: String },
 
-    /// One-command diagnostics: binary, PATH, IPC/HTTP daemon, vector coverage, audit chain, clients
+    /// One-command diagnostics: binary, PATH, IPC/HTTP daemon, vector coverage, audit chain, hooks, conflicts
     Doctor,
 
-    /// Register memory across AI clients (`--mode auto|mcp|cli|hybrid`)
+    /// Register memory across AI clients (`--mode auto|mcp|cli|hybrid`, `--hooks auto|on|off`)
     Connect {
         #[arg(long, default_value = "all")]
         target: Vec<String>,
         /// Integration mode: `auto` (per-client optimal), `mcp` (default), `cli` (0 MCP schema tokens), or `hybrid`
         #[arg(long, default_value = "mcp")]
         mode: String,
+        /// Lifecycle hooks provisioning: `auto` (default), `on`, or `off`
+        #[arg(long, default_value = "auto")]
+        hooks: String,
         #[arg(long, default_value_t = false)]
         refresh_installed: bool,
         #[arg(long, default_value_t = false)]
@@ -298,6 +331,9 @@ enum Commands {
 }
 
 fn default_data_dir() -> PathBuf {
+    if let Some(pointed) = load_active_data_dir_pointer() {
+        return pointed;
+    }
     if let Some(dirs) = directories::ProjectDirs::from("io", "stone1524", "memory") {
         dirs.data_local_dir().to_path_buf()
     } else {
@@ -500,12 +536,25 @@ struct IpcCtx<'a> {
     format: OutputFormat,
 }
 
-async fn ipc_call(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<Value> {
+async fn ipc_call_with_cwd(
+    ctx: &IpcCtx<'_>,
+    method: &str,
+    params: Value,
+    send_cwd: bool,
+) -> Result<Value> {
+    let cwd = if send_cwd {
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
     let req = IpcRequest {
         build_id: BUILD_ID.to_string(),
         agent: ctx.agent.to_string(),
         method: method.to_string(),
         params,
+        cwd,
     };
     let resp = send_or_spawn(ctx.data_dir, req, ctx.semantic, ctx.model, ctx.http_port).await?;
     if resp.ok {
@@ -519,10 +568,23 @@ async fn ipc_call(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<Value
     }
 }
 
-async fn ipc_print(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<()> {
-    let data = ipc_call(ctx, method, params).await?;
+async fn ipc_call(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<Value> {
+    ipc_call_with_cwd(ctx, method, params, true).await
+}
+
+async fn ipc_print_with_cwd(
+    ctx: &IpcCtx<'_>,
+    method: &str,
+    params: Value,
+    send_cwd: bool,
+) -> Result<()> {
+    let data = ipc_call_with_cwd(ctx, method, params, send_cwd).await?;
     print_output(&data, ctx.format);
     Ok(())
+}
+
+async fn ipc_print(ctx: &IpcCtx<'_>, method: &str, params: Value) -> Result<()> {
+    ipc_print_with_cwd(ctx, method, params, true).await
 }
 
 async fn fetch_versions_for_ids(
@@ -649,18 +711,25 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 }
             }
         }
-        Commands::Boot { etag, scope } => {
+        Commands::Boot {
+            etag,
+            scope,
+            no_auto_scope,
+        } => {
             let params = serde_json::to_value(BootReq { etag, scope }).unwrap_or_default();
-            ipc_print(&ctx, "mem_boot", params).await
+            ipc_print_with_cwd(&ctx, "mem_boot", params, !no_auto_scope).await
         }
         Commands::Recall {
             query,
             scope,
             kind,
             tag,
+            file_ctx,
             budget,
             hop,
             hist,
+            strict_scope,
+            no_auto_scope,
         } => {
             let kinds = if kind.is_empty() {
                 None
@@ -672,6 +741,11 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 Some(parsed)
             };
             let tags = if tag.is_empty() { None } else { Some(tag) };
+            let files = if file_ctx.is_empty() {
+                None
+            } else {
+                Some(file_ctx)
+            };
             let params = serde_json::to_value(RecallReq {
                 q: query,
                 scope,
@@ -681,9 +755,12 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 budget: Some(budget),
                 hop,
                 hist: Some(hist),
+                files,
+                strict_scope: if strict_scope { Some(true) } else { None },
+                prefer_scope: None,
             })
             .unwrap_or_default();
-            ipc_print(&ctx, "mem_recall", params).await
+            ipc_print_with_cwd(&ctx, "mem_recall", params, !no_auto_scope).await
         }
         Commands::Get { ids, hist } => {
             let params = serde_json::to_value(RecallReq {
@@ -702,11 +779,20 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             file,
             kind,
             scope,
+            no_auto_scope,
             tags,
             sup,
             ttl,
             json: raw_json_opt,
         } => {
+            let resolved_scope = match scope {
+                Some(s) if !s.trim().is_empty() => s,
+                _ if !no_auto_scope => std::env::current_dir()
+                    .ok()
+                    .and_then(|d| detect_git_scope(&d))
+                    .unwrap_or_else(|| "global".into()),
+                _ => "global".into(),
+            };
             let req: CommitReq = if let Some(raw_json) = raw_json_opt {
                 serde_json::from_str(&raw_json)
                     .map_err(|e| MemoryError::InvalidArgs(e.to_string()))?
@@ -724,7 +810,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 CommitReq {
                     ops: vec![CommitOp::Add {
                         k: parse_kind(&kind)?,
-                        s: scope,
+                        s: resolved_scope,
                         c: text,
                         tags,
                         sup,
@@ -736,7 +822,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 }
             };
             let params = serde_json::to_value(req).unwrap_or_default();
-            ipc_print(&ctx, "mem_commit", params).await
+            ipc_print_with_cwd(&ctx, "mem_commit", params, !no_auto_scope).await
         }
         Commands::Set {
             id,
@@ -917,17 +1003,55 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 ipc_print(&ctx, "mem_commit", params).await
             }
         },
-        Commands::Episode { text, stdin, file } => {
+        Commands::Episode {
+            text,
+            stdin,
+            file,
+            scope,
+            source,
+            no_auto_scope,
+        } => {
             let raw = read_text_input(text, stdin, file)?.ok_or_else(|| {
                 MemoryError::InvalidArgs(
                     "provide episode text, `--stdin`, or `--file <path>`".into(),
                 )
             })?;
+            let resolved_scope = match scope {
+                Some(s) if !s.trim().is_empty() => Some(s),
+                _ if !no_auto_scope => std::env::current_dir()
+                    .ok()
+                    .and_then(|d| detect_git_scope(&d)),
+                _ => None,
+            };
             let req = CommitReq {
-                ops: vec![CommitOp::Episode { raw }],
+                ops: vec![CommitOp::Episode {
+                    raw,
+                    scope: resolved_scope,
+                    source,
+                }],
             };
             let params = serde_json::to_value(req).unwrap_or_default();
-            ipc_print(&ctx, "mem_commit", params).await
+            ipc_print_with_cwd(&ctx, "mem_commit", params, !no_auto_scope).await
+        }
+        Commands::Hook { client, event } => {
+            let mut raw_bytes = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut raw_bytes);
+            let stdin_text = decode_text_bytes(&raw_bytes).unwrap_or_default();
+            let out = handle_hook_event(
+                &client,
+                &event,
+                &stdin_text,
+                &data_dir,
+                semantic,
+                cli.model.as_deref(),
+                Some(cli.http_port),
+            )
+            .await;
+            println!(
+                "{}",
+                serde_json::to_string(&out).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(())
         }
         Commands::Ops { action } => {
             let act = match action.to_lowercase().as_str() {
@@ -938,9 +1062,10 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 "nightly" => OpsAction::Nightly,
                 "reindex" => OpsAction::Reindex,
                 "reindex-all" | "reindex_all" => OpsAction::ReindexAll,
+                "conflicts" => OpsAction::Conflicts,
                 other => {
                     return Err(MemoryError::InvalidArgs(format!(
-                        "unknown ops action '{other}': expected status | queue | batches | verify-audit | nightly | reindex | reindex-all"
+                        "unknown ops action '{other}': expected status | queue | batches | verify-audit | nightly | reindex | reindex-all | conflicts"
                     )));
                 }
             };
@@ -971,8 +1096,23 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             )
             .await
             .ok();
+            let conflicts_data = ipc_call(
+                &ctx,
+                "mem_ops",
+                serde_json::to_value(OpsReq {
+                    act: OpsAction::Conflicts,
+                })
+                .unwrap_or_default(),
+            )
+            .await
+            .ok();
             let http_ok = check_http_health(cli.http_port).await;
             let connect_state = load_connect_state(&data_dir);
+            let git_scope = std::env::current_dir()
+                .ok()
+                .and_then(|d| detect_git_scope(&d));
+            let hooks_installed = inspect_installed_hooks();
+            let auto_distill_llm = LlmConfig::from_env_optional().is_some();
 
             let active = status_data
                 .as_ref()
@@ -986,6 +1126,10 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 .as_ref()
                 .and_then(|v| v["data"]["ok"].as_bool())
                 .unwrap_or(false);
+            let active_conflicts = conflicts_data
+                .as_ref()
+                .and_then(|v| v["data"]["count"].as_u64())
+                .unwrap_or(0);
             let vector_coverage_ok = !semantic || vecs_loaded >= active;
             let healthy = audit_ok && status_data.is_some() && vector_coverage_ok;
 
@@ -996,9 +1140,13 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 "binary": exe.map(|p| p.display().to_string()),
                 "in_path": in_path,
                 "data_dir": normalize_data_dir_key(&data_dir),
+                "git_auto_scope": git_scope,
                 "daemon_was_warm": ipc_ping.is_some(),
                 "http_health_ok": http_ok,
                 "vector_coverage_ok": vector_coverage_ok,
+                "auto_distill_llm_configured": auto_distill_llm,
+                "active_conflicts": active_conflicts,
+                "hooks_installed": hooks_installed,
                 "status": status_data.map(|v| v["data"].clone()),
                 "audit": audit_data.map(|v| v["data"].clone()),
                 "connect_state": connect_state,
@@ -1009,17 +1157,20 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
         Commands::Connect {
             target,
             mode,
+            hooks,
             refresh_installed,
             dry_run,
         } => {
             let parsed_mode = ConnectMode::from_str(&mode)?;
+            let parsed_hooks = HooksMode::from_str(&hooks)?;
             let exe = std::env::current_exe()?;
-            let res = connect_clients_with_mode(
+            let res = connect_clients_with_options(
                 &target,
                 &exe,
                 &data_dir,
                 cli.http_port,
                 parsed_mode,
+                parsed_hooks,
                 refresh_installed,
                 dry_run,
             )?;

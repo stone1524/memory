@@ -3,6 +3,7 @@ pub mod core;
 pub mod engine;
 pub mod ipc;
 pub mod northbound;
+pub mod scope;
 pub mod search;
 pub mod southbound;
 pub mod store;

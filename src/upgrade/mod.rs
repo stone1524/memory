@@ -61,46 +61,125 @@ pub fn verify_ed25519_signature(payload: &[u8], sig_b64: &str, pubkey_b64: &str)
         .map_err(|_| MemoryError::Crypto("ed25519 signature verification FAILED".into()))
 }
 
-pub async fn check_latest_release() -> Result<serde_json::Value> {
-    let client = reqwest::Client::builder()
+fn build_github_client(timeout_secs: u64, follow_redirects: bool) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
         .user_agent(format!("memory/{VERSION}"))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| MemoryError::Internal(e.to_string()))?;
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if !follow_redirects {
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
+    b.build().map_err(|e| MemoryError::Internal(e.to_string()))
+}
 
-    let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
+fn synthetic_assets_for_tag(tag: &str, target: &str) -> serde_json::Value {
+    let bin_name = if cfg!(windows) {
+        format!("memory-{target}.exe")
+    } else {
+        format!("memory-{target}")
+    };
+    let sig_name = format!("{bin_name}.sig");
+    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/{tag}");
+    json!([
+        { "name": bin_name, "browser_download_url": format!("{base}/{bin_name}") },
+        { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/SHA256SUMS.txt") },
+        { "name": sig_name, "browser_download_url": format!("{base}/{sig_name}") }
+    ])
+}
+
+/// Zero-rate-limit tag resolution via `https://github.com/<repo>/releases/latest` HTTP redirect.
+async fn check_latest_release_via_redirect() -> Result<serde_json::Value> {
+    let client = build_github_client(15, false)?;
+    let url = format!("https://github.com/{RELEASE_REPO}/releases/latest");
     let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| MemoryError::Internal(format!("release check failed: {e}")))?;
+        .map_err(|e| MemoryError::Internal(format!("redirect release check failed: {e}")))?;
 
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(json!({
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if let Some((_, tag)) = loc.rsplit_once("/tag/") {
+            let tag = tag.trim().trim_end_matches('/');
+            if !tag.is_empty() {
+                let latest = tag.trim_start_matches('v');
+                let target = current_target_triple();
+                return Ok(json!({
+                    "current": VERSION,
+                    "latest": latest,
+                    "tag": tag,
+                    "target": target,
+                    "update_available": latest != VERSION,
+                    "release_url": loc,
+                    "resolved_via": "redirect",
+                    "assets": synthetic_assets_for_tag(tag, target)
+                }));
+            }
+        }
+    }
+
+    Err(MemoryError::Internal(format!(
+        "unable to resolve latest release redirect (status={})",
+        resp.status()
+    )))
+}
+
+pub async fn check_latest_release() -> Result<serde_json::Value> {
+    let client = build_github_client(15, true)?;
+    let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json");
+    if let Ok(tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            req = req.bearer_auth(tok);
+        }
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => Ok(json!({
             "current": VERSION,
             "latest": VERSION,
             "update_available": false,
             "note": "no published release yet"
-        }));
+        })),
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| MemoryError::Internal(e.to_string()))?;
+            let Some(tag) = body["tag_name"].as_str().filter(|s| !s.is_empty()) else {
+                return check_latest_release_via_redirect().await;
+            };
+            let latest = tag.trim_start_matches('v');
+            let update_available = latest != VERSION;
+            let assets = if body["assets"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            {
+                body["assets"].clone()
+            } else {
+                synthetic_assets_for_tag(tag, current_target_triple())
+            };
+            Ok(json!({
+                "current": VERSION,
+                "latest": latest,
+                "tag": tag,
+                "target": current_target_triple(),
+                "update_available": update_available,
+                "release_url": body["html_url"].as_str().unwrap_or(""),
+                "resolved_via": "github_api",
+                "assets": assets
+            }))
+        }
+        Ok(_rate_limited_or_err) => check_latest_release_via_redirect().await,
+        Err(_) => check_latest_release_via_redirect().await,
     }
-
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| MemoryError::Internal(e.to_string()))?;
-    let tag = body["tag_name"].as_str().unwrap_or(VERSION);
-    let latest = tag.trim_start_matches('v');
-    let update_available = latest != VERSION;
-
-    Ok(json!({
-        "current": VERSION,
-        "latest": latest,
-        "tag": tag,
-        "target": current_target_triple(),
-        "update_available": update_available,
-        "release_url": body["html_url"].as_str().unwrap_or(""),
-        "assets": body["assets"]
-    }))
 }
 
 /// Download, SHA-256 verify (and Ed25519 verify when pubkey is pinned), hot-replace the current

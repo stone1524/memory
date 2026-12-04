@@ -284,6 +284,16 @@ pub struct RecallReq {
     /// Include invalidated/superseded/cold-archived history (`false` by default).
     #[serde(default)]
     pub hist: Option<bool>,
+    /// Optional active file paths (e.g. `src/ipc/mod.rs`) to boost matching `path:<glob>` claims.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Disable Dual-Tier `global` fallback when querying `proj:*` scopes (`false` by default).
+    #[serde(default)]
+    pub strict_scope: Option<bool>,
+    /// Internal soft-affinity scope auto-detected from caller `cwd` when explicit `scope` is omitted.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub prefer_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -390,7 +400,13 @@ pub enum CommitOp {
         v: Option<String>,
     },
     /// Append raw episode text into L2 cold queue for async LLM distillation.
-    Episode { raw: String },
+    Episode {
+        raw: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -439,6 +455,7 @@ pub enum OpsAction {
     Nightly,
     Reindex,
     ReindexAll,
+    Conflicts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

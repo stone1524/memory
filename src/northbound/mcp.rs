@@ -162,11 +162,15 @@ pub async fn run_mcp_stdio(
         let model_owned = model.map(ToString::to_string);
 
         let reply = handle_jsonrpc(parsed, move |tool_name, args| async move {
+            let caller_cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
             let ipc_req = IpcRequest {
                 build_id: crate::core::BUILD_ID.to_string(),
                 agent,
                 method: tool_name,
                 params: args,
+                cwd: caller_cwd,
             };
             match send_or_spawn(&dir, ipc_req, semantic, model_owned.as_deref(), http_port).await {
                 Ok(resp) if resp.ok => Ok(resp.data.unwrap_or_else(|| json!({}))),

@@ -8,8 +8,9 @@
 
 use crate::core::{BUILD_ID, BootReq, CommitReq, OpsReq, RecallReq, Result, VERSION, now_unix};
 use crate::engine::MemoryEngine;
-use crate::ipc::dispatch_in_process;
+use crate::ipc::dispatch_daemon_async;
 use crate::northbound::mcp::handle_jsonrpc;
+use crate::search::Embedder;
 use axum::{
     Json, Router,
     extract::State,
@@ -21,13 +22,15 @@ use schemars::schema_for;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone)]
 struct HttpState {
     engine: Arc<Mutex<MemoryEngine>>,
+    embedder: Arc<dyn Embedder>,
+    boot_etag_snap: Arc<RwLock<String>>,
     last_active: Arc<AtomicI64>,
     token: String,
     port: u16,
@@ -57,12 +60,16 @@ pub async fn serve_http(
     data_dir: PathBuf,
     port: u16,
     engine: Arc<Mutex<MemoryEngine>>,
+    embedder: Arc<dyn Embedder>,
+    boot_etag_snap: Arc<RwLock<String>>,
     last_active: Arc<AtomicI64>,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
     let token = load_or_create_http_token(&data_dir)?;
     let state = HttpState {
         engine,
+        embedder,
+        boot_etag_snap,
         last_active,
         token,
         port,
@@ -160,10 +167,13 @@ async fn mcp_http(
     state.last_active.store(now_unix(), Ordering::Relaxed);
     let agent = extract_agent(&headers);
     let eng = state.engine.clone();
+    let emb = state.embedder.clone();
+    let etag = state.boot_etag_snap.clone();
 
     let resp = handle_jsonrpc(body, move |tool, args| async move {
-        let mut guard = eng.lock().await;
-        dispatch_in_process(&mut guard, &tool, args, &agent).map_err(|e| e.to_wire_json())
+        dispatch_daemon_async(&eng, &emb, &etag, &tool, args, &agent, None)
+            .await
+            .map_err(|e| e.to_wire_json())
     })
     .await
     .unwrap_or_else(|| json!({"ok": true}));
@@ -180,8 +190,17 @@ async fn rest_dispatch(
     check_auth(&headers, &state.token)?;
     state.last_active.store(now_unix(), Ordering::Relaxed);
     let agent = extract_agent(&headers);
-    let mut guard = state.engine.lock().await;
-    match dispatch_in_process(&mut guard, method, body, &agent) {
+    match dispatch_daemon_async(
+        &state.engine,
+        &state.embedder,
+        &state.boot_etag_snap,
+        method,
+        body,
+        &agent,
+        None,
+    )
+    .await
+    {
         Ok(val) => Ok(Json(val)),
         Err(err) => Err((StatusCode::BAD_REQUEST, Json(err.to_wire_json()))),
     }

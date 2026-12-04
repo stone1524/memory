@@ -6,12 +6,12 @@ use crate::core::{
 };
 use jieba_rs::Jieba;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 const AUDIT_GENESIS: [u8; 32] = [0u8; 32];
 
 static JIEBA: OnceLock<Jieba> = OnceLock::new();
@@ -213,6 +213,96 @@ impl Store {
             )
             .optional()?;
         Ok(val.and_then(|s| s.parse().ok()).unwrap_or(1))
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(MemoryError::from)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO kv_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Flush buffered ACT-R recall hit increments in a single SQLite transaction (zero hot-path write amplification).
+    pub fn batch_flush_hits(&mut self, pending: &HashMap<String, (u32, i64)>) -> Result<usize> {
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE claims
+                 SET hit_count = hit_count + ?1,
+                     last_hit_at = CASE WHEN last_hit_at IS NULL OR last_hit_at < ?2 THEN ?2 ELSE last_hit_at END
+                 WHERE id = ?3",
+            )?;
+            for (id, (delta, last_at)) in pending {
+                updated += stmt.execute(params![*delta as i64, *last_at, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Load active explicit `EdgeRel::Contradicts` pairs where both endpoints are currently active.
+    pub fn load_active_contradiction_pairs(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.src_id, e.dst_id
+             FROM edges e
+             JOIN claims s ON s.id = e.src_id AND s.invalidated_at IS NULL
+             JOIN claims d ON d.id = e.dst_id AND d.invalidated_at IS NULL
+             WHERE e.rel = ?1
+             ORDER BY e.created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![EdgeRel::Contradicts.to_i64(), limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Check whether any graph edge already connects `a` and `b` in either direction.
+    pub fn has_any_edge_between(&self, a: &str, b: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM edges
+                 WHERE (src_id = ?1 AND dst_id = ?2) OR (src_id = ?2 AND dst_id = ?1)
+                 LIMIT 1",
+                params![a, b],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Check if an audit entry indicates the claim was created by automated distillation.
+    pub fn was_authored_by_distiller(&self, claim_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT agent FROM audit_chain WHERE target = ?1 AND op = 'add' ORDER BY seq ASC LIMIT 1",
+                params![claim_id],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|a| a.eq_ignore_ascii_case("distiller") || a.eq_ignore_ascii_case("daemon-distill"))
+            .unwrap_or(false)
     }
 
     pub fn bump_generation(tx: &Transaction<'_>) -> Result<i64> {
@@ -858,6 +948,19 @@ fn migrate(conn: &Connection) -> Result<()> {
              );
 
              PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    if ver < 2 {
+        conn.execute_batch(
+            "BEGIN EXCLUSIVE;
+             ALTER TABLE episodes ADD COLUMN scope_hint TEXT NOT NULL DEFAULT 'global';
+             ALTER TABLE episodes ADD COLUMN source_ref TEXT;
+             CREATE INDEX IF NOT EXISTS idx_episodes_undistilled
+                 ON episodes(distilled, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_episodes_source_ref
+                 ON episodes(source_ref) WHERE source_ref IS NOT NULL;
+             PRAGMA user_version = 2;
              COMMIT;",
         )?;
     }

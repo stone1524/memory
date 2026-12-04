@@ -98,6 +98,9 @@ impl Embedder for TestHashEmbedder {
 }
 
 #[cfg(feature = "semantic")]
+const QUERY_CACHE_CAP: usize = 128;
+
+#[cfg(feature = "semantic")]
 pub struct LocalOnnxEmbedder {
     model_name: String,
     fingerprint: String,
@@ -105,6 +108,7 @@ pub struct LocalOnnxEmbedder {
     use_e5_prefix: bool,
     cache_dir: PathBuf,
     inner: OnceLock<std::result::Result<std::sync::Mutex<fastembed::TextEmbedding>, String>>,
+    query_cache: std::sync::Mutex<std::collections::VecDeque<(String, Vec<f32>)>>,
 }
 
 #[cfg(feature = "semantic")]
@@ -130,6 +134,9 @@ impl LocalOnnxEmbedder {
             use_e5_prefix,
             cache_dir,
             inner: OnceLock::new(),
+            query_cache: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                QUERY_CACHE_CAP,
+            )),
         }
     }
 
@@ -200,11 +207,26 @@ impl Embedder for LocalOnnxEmbedder {
         true
     }
     fn encode_query(&self, text: &str) -> Result<Vec<f32>> {
-        if self.use_e5_prefix {
-            self.encode_raw(&format!("query: {text}"))
-        } else {
-            self.encode_raw(text)
+        if let Ok(mut cache) = self.query_cache.lock()
+            && let Some(pos) = cache.iter().position(|(k, _)| k == text)
+            && let Some(entry) = cache.remove(pos)
+        {
+            let vec = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(vec);
         }
+        let vec = if self.use_e5_prefix {
+            self.encode_raw(&format!("query: {text}"))?
+        } else {
+            self.encode_raw(text)?
+        };
+        if let Ok(mut cache) = self.query_cache.lock() {
+            if cache.len() >= QUERY_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back((text.to_string(), vec.clone()));
+        }
+        Ok(vec)
     }
     fn encode_passage(&self, text: &str) -> Result<Vec<f32>> {
         if self.use_e5_prefix {
@@ -414,35 +436,51 @@ impl VectorPool {
         self.data.truncate(self.slots.len() * self.dim);
     }
 
-    /// Top-K cosine search using partial selection (`select_nth_unstable_by`, O(N)).
+    /// Top-K cosine search using zero-allocation index scoring (`select_nth_unstable_by`, O(N)).
+    /// Only materializes `claim_id` Strings for the final Top-K winners.
     pub fn search_top_k(
         &self,
         query: &[f32],
         k: usize,
         scope_prefix: Option<&str>,
     ) -> Vec<(i64, String, f32)> {
+        self.search_top_k_scoped(query, k, scope_prefix, true)
+    }
+
+    /// Top-K cosine search supporting Dual-Tier scope fusion (`strict = false` includes `global` alongside `proj:*`).
+    pub fn search_top_k_scoped(
+        &self,
+        query: &[f32],
+        k: usize,
+        scope_prefix: Option<&str>,
+        strict: bool,
+    ) -> Vec<(i64, String, f32)> {
         if self.dim == 0 || query.len() != self.dim || self.slots.is_empty() || k == 0 {
             return Vec::new();
         }
-        let mut scored: Vec<(i64, String, f32)> = Vec::with_capacity(self.slots.len());
+        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(self.slots.len());
         for (idx, slot) in self.slots.iter().enumerate() {
-            if let Some(pref) = scope_prefix {
-                if !scope_matches(&slot.scope, pref) {
-                    continue;
-                }
+            if !crate::scope::evaluate_scope_tier(&slot.scope, scope_prefix, strict).is_match() {
+                continue;
             }
             let slice = &self.data[idx * self.dim..(idx + 1) * self.dim];
             let cos = dot_f16_f32(slice, query);
-            scored.push((slot.rowid, slot.claim_id.clone(), cos));
+            scored.push((idx, cos));
         }
         if scored.len() > k {
             scored.select_nth_unstable_by(k, |a, b| {
-                b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
             });
             scored.truncate(k);
         }
-        scored.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored
+            .into_iter()
+            .map(|(idx, cos)| {
+                let slot = &self.slots[idx];
+                (slot.rowid, slot.claim_id.clone(), cos)
+            })
+            .collect()
     }
 
     /// Find nearest active claims in the exact same scope (real-time ingestion dedup & conflict gate).
@@ -450,7 +488,7 @@ impl VectorPool {
         if self.dim == 0 || vec.len() != self.dim || self.slots.is_empty() {
             return Vec::new();
         }
-        let mut scored = Vec::new();
+        let mut scored: Vec<(usize, f32)> = Vec::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             if slot.scope != scope {
                 continue;
@@ -458,12 +496,64 @@ impl VectorPool {
             let slice = &self.data[idx * self.dim..(idx + 1) * self.dim];
             let cos = dot_f16_f32(slice, vec);
             if cos >= 0.80 {
-                scored.push((slot.claim_id.clone(), cos));
+                scored.push((idx, cos));
             }
         }
         scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(top_k);
         scored
+            .into_iter()
+            .map(|(idx, cos)| (self.slots[idx].claim_id.clone(), cos))
+            .collect()
+    }
+
+    /// Scan same-scope active vector pairs whose cosine lies in `[min_cos, max_cos)` for conflict audit.
+    pub fn find_near_conflict_pairs(
+        &self,
+        min_cos: f32,
+        max_cos: f32,
+        limit: usize,
+    ) -> Vec<(String, String, String, f32)> {
+        if self.dim == 0 || self.slots.len() < 2 || limit == 0 {
+            return Vec::new();
+        }
+        let mut by_scope: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            by_scope.entry(slot.scope.as_str()).or_default().push(idx);
+        }
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for indices in by_scope.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            // Cap O(N^2) pairwise scan per scope to keep ops conflicts sub-10ms on large corpora
+            let capped = &indices[..indices.len().min(600)];
+            for i in 0..capped.len() {
+                let ia = capped[i];
+                let a = &self.data[ia * self.dim..(ia + 1) * self.dim];
+                let a_f32: Vec<f32> = a.iter().map(|v| v.to_f32()).collect();
+                for &ib in &capped[i + 1..] {
+                    let b = &self.data[ib * self.dim..(ib + 1) * self.dim];
+                    let cos = dot_f16_f32(b, &a_f32);
+                    if cos >= min_cos && cos < max_cos {
+                        pairs.push((ia, ib, cos));
+                    }
+                }
+            }
+        }
+        pairs.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        pairs.truncate(limit);
+        pairs
+            .into_iter()
+            .map(|(ia, ib, cos)| {
+                (
+                    self.slots[ia].claim_id.clone(),
+                    self.slots[ib].claim_id.clone(),
+                    self.slots[ia].scope.clone(),
+                    cos,
+                )
+            })
+            .collect()
     }
 }
 
