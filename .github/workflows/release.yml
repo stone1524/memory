@@ -25,10 +25,10 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
-          - os: macos-latest
+          - os: macos-14
             target: aarch64-apple-darwin
             ext: ""
-          - os: macos-latest
+          - os: macos-14
             target: x86_64-apple-darwin
             ext: ""
 
