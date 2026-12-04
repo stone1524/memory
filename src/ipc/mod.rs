@@ -190,10 +190,10 @@ fn spawn_daemon_detached(
     if let Some(m) = model {
         cmd.arg("--model").arg(m);
     }
-    cmd.arg("daemon");
     if let Some(port) = http_port {
         cmd.arg("--http-port").arg(port.to_string());
     }
+    cmd.arg("daemon");
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

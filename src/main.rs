@@ -25,23 +25,28 @@ use std::path::{Path, PathBuf};
 )]
 struct Cli {
     /// Directory storing brain.db, cold/archive-YYYY.db, models/, and snapshots/
-    #[arg(long, env = "MEMORY_DATA_DIR")]
+    #[arg(long, global = true, env = "MEMORY_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
     /// Agent label recorded in SHA-256 audit chain
-    #[arg(long, env = "MEMORY_AGENT", default_value = "cli")]
+    #[arg(long, global = true, env = "MEMORY_AGENT", default_value = "cli")]
     agent: String,
 
     /// Disable local ONNX semantic embeddings (pure FTS5 BM25 mode)
-    #[arg(long, env = "MEMORY_NO_SEMANTIC", default_value_t = false)]
+    #[arg(
+        long,
+        global = true,
+        env = "MEMORY_NO_SEMANTIC",
+        default_value_t = false
+    )]
     no_semantic: bool,
 
     /// Local ONNX embedding model name (default: multilingual-e5-small)
-    #[arg(long, env = "MEMORY_MODEL")]
+    #[arg(long, global = true, env = "MEMORY_MODEL")]
     model: Option<String>,
 
     /// Loopback HTTP port for MCP Streamable HTTP (/mcp) & REST/OpenAPI (/v1/*)
-    #[arg(long, env = "MEMORY_HTTP_PORT", default_value_t = 47321)]
+    #[arg(long, global = true, env = "MEMORY_HTTP_PORT", default_value_t = 47321)]
     http_port: u16,
 
     #[command(subcommand)]
