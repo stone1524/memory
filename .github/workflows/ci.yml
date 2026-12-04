@@ -32,8 +32,11 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Clippy (zero warnings)
+      - name: Clippy (no-default-features, zero warnings)
         run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (default semantic ONNX feature, zero warnings)
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Test (core + contracts + crypto backup + FTS5)
         run: cargo test --no-default-features

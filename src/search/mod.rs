@@ -109,8 +109,11 @@ impl LocalOnnxEmbedder {
             .unwrap_or("multilingual-e5-small");
         let (dim, use_e5_prefix) = match chosen.to_lowercase().as_str() {
             "bge-small-zh-v1.5" | "baai/bge-small-zh-v1.5" => (512, false),
-            "bge-m3" | "baai/bge-m3" => (1024, false),
-            "all-minilm-l6-v2" => (384, false),
+            "bge-large-zh-v1.5" | "baai/bge-large-zh-v1.5" => (1024, false),
+            "multilingual-e5-base" | "intfloat/multilingual-e5-base" => (768, true),
+            "multilingual-e5-large" | "intfloat/multilingual-e5-large" => (1024, true),
+            "all-minilm-l6-v2" | "all-minilm-l6-v2-q" => (384, false),
+            "jina-embeddings-v2-base-code" | "jinaai/jina-embeddings-v2-base-code" => (768, false),
             _ => (384, true), // multilingual-e5-small
         };
         Self {
@@ -128,8 +131,20 @@ impl LocalOnnxEmbedder {
             "bge-small-zh-v1.5" | "baai/bge-small-zh-v1.5" => {
                 fastembed::EmbeddingModel::BGESmallZHV15
             }
-            "bge-m3" | "baai/bge-m3" => fastembed::EmbeddingModel::BGEM3,
+            "bge-large-zh-v1.5" | "baai/bge-large-zh-v1.5" => {
+                fastembed::EmbeddingModel::BGELargeZHV15
+            }
+            "multilingual-e5-base" | "intfloat/multilingual-e5-base" => {
+                fastembed::EmbeddingModel::MultilingualE5Base
+            }
+            "multilingual-e5-large" | "intfloat/multilingual-e5-large" => {
+                fastembed::EmbeddingModel::MultilingualE5Large
+            }
             "all-minilm-l6-v2" => fastembed::EmbeddingModel::AllMiniLML6V2,
+            "all-minilm-l6-v2-q" => fastembed::EmbeddingModel::AllMiniLML6V2Q,
+            "jina-embeddings-v2-base-code" | "jinaai/jina-embeddings-v2-base-code" => {
+                fastembed::EmbeddingModel::JinaEmbeddingsV2BaseCode
+            }
             _ => fastembed::EmbeddingModel::MultilingualE5Small,
         }
     }
