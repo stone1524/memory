@@ -4,7 +4,7 @@
 
 **人类的笔记需要散文与文件夹，但 AI 的长期记忆不需要。**
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.5.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_个深模块原语-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -120,7 +120,28 @@ memory doctor --format pretty
 memory ops conflicts
 ```
 
-### ✨ `v0.4.0` 完全体核心亮点
+### ✨ `v0.5.0` 统一长文与分布校准版核心亮点
+- **原生多节长文图谱（`ClaimKind::Doc` + `EdgeRel::HasSection`）**：通过 `mem_commit`（`op: "doc"`）直接写入结构化长文，自动按 H2 / `>400` Token 分节向量化并带文档级哈希锁（`expected_v`）；`mem_recall` 命中任一节时一跳附带同文档 `toc` 目录，完整保持 **4 个 MCP 原语（`< 8,000B`）** 不膨胀。
+- **默认切换 `bge-small-zh-v1.5`（512 维）+ 语料余弦 z-score 自动校准（`PoolCalibration`）**：自动采样库内两两余弦分布动态校准 `sem_floor` / `sem_floor_cross` / `warn_floor`；新增绝对相关性截断使无答案查询主动返回空集，并将 `hit_boost` 封顶至 `<= 1.05`。
+- **封存隐私作用域 `private:*` 与 `memory import-private`**：在 8 条自动通道（默认 `recall`、`boot`、`SessionStart`、`sync-rules`、LLM 蒸馏/瘦身/裁决、冲突扫描、Markdown 导出、E2EE 同步）硬编码排除 `private:*`，仅显式 `strict_scope=true` 指定 `private:*` 时可读；用户可在本机终端直接运行 `memory import-private` 导入私密笔记。
+- **阶段生命周期 TTL 与单向只读 Markdown 镜像**：支持阶段性 `fact`/`decision` 携带 `valid_days` 自动过期（`rule`/`pitfall` 永久免疫），90 天零命中非规则条目自动软归档进可回滚批次，并增量导出只读 Markdown 镜像（`export_dir` + `weekly-digest.md` + 每日 Git 快照）。
+- **10 客户端统一接入与漂移巡检（`memory connect`）**：覆盖一等公民 4 端（`antigravity`、`claude`、`codex`、`cursor`）与通用模板 6 端（`zcode`、`gemini-cli`、`vscode`、`windsurf`、`cline`、`opencode`），内置 `--retire-secondbrain` 一键注销旧 `obsidian-second-brain` 并在 `memory doctor` 输出 `client_drift`。
+- **工作区路径映射与 120 / 160 `SessionStart` 预算拆分**：280 Token 启动预算拆分为 `L0 <= 120`（仅 `focus` + `rules`，`persona` 按需召回）+ 当前项目 Top-3 条目 `<= 160`，非 Git 工作区自动命中 `[scopes]` 路径映射。
+
+### 📊 真实生产语料收敛实测（`v0.4.0 → v0.5.0`，P0 → P5 验收门禁）
+
+基于 30 条中文黄金评测集（24 条正例 + 6 条无答案负例，115 条活跃向量，本地 `bge-small-zh-v1.5` 512 维 + `AVX2+F16C+FMA`）：
+
+| 验收指标 | `v0.4.0` 基线 (P0) | `v0.5.0` 收敛后 (P5) | 门禁要求 |
+|---|---|---|---|
+| **Recall@1 / Recall@3 / Recall@5** | — | **`100%` (`1.00`) · MRR `1.00`** | `>= 90%` |
+| **Top-3 无关结果率** | — | **`6.25%`** | `<= 15%` |
+| **无答案查询正确返回空集率** | `0%`（平均浪费 ~1,092 tok） | **`83.3%`** | `>= 80%` |
+| **活跃冲突误报数** | `40`（硬编码 `0.90` 阈值） | **`2`**（z-score + 同 scope + 词法门禁） | `<= 2` |
+| **热混合检索延迟** | — | **`p50 = 2.80 ms` · `p95 = 5.58 ms`** | `<= 10 ms` |
+| **SessionStart 上下文注入** | 仅 L0（吃满 280 tok） | **`<= 280` tok**（`L0 <= 120` + 项目 Top-3 `<= 160`） | `<= 280` tok 且含项目条目 |
+
+### ✨ `v0.4.0` 既有核心能力
 - **硬件 `AVX2 + F16C + FMA` SIMD 向量池 + 加权混合检索与评测门禁**：运行时自动启用硬件 SIMD 内积加速；FTS5 拆分为精确词/代码标识符主通道 + 降权中文 Bigram 兜底；支持 `memory recall --explain` 输出各维度打分拆解，以及 `memory eval` 黄金回归门禁（实测 `Recall@5 = 1.0`，`p50 = 0.26ms`，`p95 = 0.36ms`）。
 - **冷库透明联邦穿透 (`--hist`)**：传入 `hist = true` 时按需只读穿透 `cold/archive-*.db`（同时支持全文搜索与精确 ID 查回并标注 `cold: true`），日常热路径 **0 开销**。
 - **零依赖内嵌本地 Web 控制台 (`memory ui` / `GET /ui`)**：单文件内嵌暗色面板（约 15 KB、0 CDN、本机回环 Bearer 鉴权），支持 `--explain` 实时检索、冲突一键裁决（受人工规则护栏保护）、SVG 知识演化图谱、L0 槽位编辑与 L2 队列审计。
@@ -146,7 +167,7 @@ memory ops conflicts
 - **更新或推翻旧记忆**（自动建立双时态 `supersedes` 链路，物理零删除）：
   - *“更新一下记忆：本地服务端口改成 8080 了，替代掉旧规则。”*
 - **中英文跨语言混合检索**：
-  - 用英文问也能精准命中中文规则（反之亦然），由本地 `multilingual-e5-small` ONNX + FTS5 RRF 混合驱动。
+  - 用英文问也能精准命中中文规则（反之亦然），由本地 `bge-small-zh-v1.5` ONNX + FTS5 RRF 混合驱动。
 
 ### 2. 一等公民 CLI 高频速查
 
@@ -254,7 +275,7 @@ memory upgrade
 | 环境变量 | 配置项 (`config.toml`) | 默认值 | 说明 |
 |---|---|---|---|
 | `MEMORY_DATA_DIR` | — | 系统本地数据目录 | 存放 `brain.db`、`cold/`、`models/`、`snapshots/`、`config.toml` |
-| `MEMORY_MODEL` | — | `multilingual-e5-small` | 本地 ONNX 语义向量模型（首次调用自动缓存到本地） |
+| `MEMORY_MODEL` | `daemon.model` | `bge-small-zh-v1.5` | 本地 ONNX 语义向量模型（首次调用自动缓存到本地） |
 | `MEMORY_NO_SEMANTIC` | — | `false` | 设为 `true`（或 `--no-semantic`）时切换为纯 FTS5 BM25 零模型模式 |
 | `MEMORY_HTTP_PORT` | — | `47321` | 本机 HTTP / `/ui` / Streamable MCP 端口 |
 | `MEMORY_AUTO_DISTILL` | `daemon.auto_distill` | `true` | 开启后台守护进程空闲（`>=45s`）锁外自动蒸馏 |
@@ -263,7 +284,7 @@ memory upgrade
 | `MEMORY_LLM_PROVIDER` / `BASE_URL` / `API_KEY` / `MODEL` | `llm.*` | `openai` | `distill`、`compact`、`adjudicate` 与后台自动蒸馏 LLM 接口 |
 
 **内置支持的本地 ONNX 模型（`--model` / `MEMORY_MODEL`）**：
-`multilingual-e5-small` *（默认，384 维）* · `multilingual-e5-base` *（768 维）* · `multilingual-e5-large` *（1024 维）* · `bge-small-zh-v1.5` *（512 维）* · `bge-large-zh-v1.5` *（1024 维）* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *（384 维）* · `jina-embeddings-v2-base-code` *（768 维）*。
+`bge-small-zh-v1.5` *（v0.5+ 默认，512 维）* · `bge-large-zh-v1.5` *（1024 维）* · `multilingual-e5-small` *（384 维）* · `multilingual-e5-base` *（768 维）* · `multilingual-e5-large` *（1024 维）* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *（384 维）* · `jina-embeddings-v2-base-code` *（768 维）*。
 
 ---
 

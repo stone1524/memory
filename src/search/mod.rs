@@ -117,7 +117,7 @@ impl LocalOnnxEmbedder {
         let chosen = model_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("multilingual-e5-small");
+            .unwrap_or("bge-small-zh-v1.5");
         let (dim, use_e5_prefix) = match chosen.to_lowercase().as_str() {
             "bge-small-zh-v1.5" | "baai/bge-small-zh-v1.5" => (512, false),
             "bge-large-zh-v1.5" | "baai/bge-large-zh-v1.5" => (1024, false),
@@ -166,6 +166,46 @@ impl LocalOnnxEmbedder {
     fn get_or_init(&self) -> Result<&std::sync::Mutex<fastembed::TextEmbedding>> {
         let res = self.inner.get_or_init(|| {
             let _ = std::fs::create_dir_all(&self.cache_dir);
+            // Auto-discover colocated ONNX Runtime shared library for `semantic-dynamic` builds.
+            if std::env::var_os("ORT_DYLIB_PATH").is_none()
+                && let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let lib_name = if cfg!(windows) {
+                    "onnxruntime.dll"
+                } else if cfg!(target_os = "macos") {
+                    "libonnxruntime.dylib"
+                } else {
+                    "libonnxruntime.so"
+                };
+                let candidate = dir.join(lib_name);
+                if candidate.is_file() {
+                    // SAFETY: Called once inside OnceLock before ONNX Runtime initializes.
+                    unsafe {
+                        std::env::set_var("ORT_DYLIB_PATH", &candidate);
+                    }
+                }
+            }
+            // Prefer offline cache when model files are already staged under cache_dir.
+            if std::env::var_os("HF_HUB_OFFLINE").is_none() {
+                let model_cached = std::fs::read_dir(&self.cache_dir)
+                    .ok()
+                    .map(|rd| {
+                        let key = self.model_name.to_ascii_lowercase();
+                        rd.filter_map(|e| e.ok()).any(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains(&key)
+                        })
+                    })
+                    .unwrap_or(false);
+                if model_cached {
+                    unsafe {
+                        std::env::set_var("HF_HUB_OFFLINE", "1");
+                    }
+                }
+            }
             let opts = fastembed::InitOptions::new(self.resolve_enum())
                 .with_cache_dir(self.cache_dir.clone())
                 .with_show_download_progress(false);
@@ -258,6 +298,7 @@ impl Embedder for LocalOnnxEmbedder {
     }
     fn prewarm(&self) -> Result<()> {
         let _ = self.get_or_init()?;
+        let _ = self.encode_raw("warmup");
         Ok(())
     }
 }
@@ -315,23 +356,146 @@ struct VecSlot {
     kind: ClaimKind,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct PoolCalibration {
+    pub pairs_sampled: usize,
+    pub mean: f32,
+    pub std: f32,
+    pub sem_floor: f32,
+    pub sem_floor_cross: f32,
+    pub warn_floor: f32,
+    pub dedup_floor: f32,
+}
+
+impl PoolCalibration {
+    pub fn default_for_model(model_fp: &str) -> Self {
+        if model_fp.starts_with("test-hash:") {
+            Self {
+                pairs_sampled: 0,
+                mean: 0.0,
+                std: 0.0,
+                sem_floor: 0.45,
+                sem_floor_cross: 0.40,
+                warn_floor: 0.86,
+                dedup_floor: 0.985,
+            }
+        } else if model_fp.to_ascii_lowercase().contains("e5") {
+            Self {
+                pairs_sampled: 0,
+                mean: 0.84,
+                std: 0.03,
+                sem_floor: 0.88,
+                sem_floor_cross: 0.82,
+                warn_floor: 0.93,
+                dedup_floor: 0.985,
+            }
+        } else {
+            Self {
+                pairs_sampled: 0,
+                mean: 0.34,
+                std: 0.08,
+                sem_floor: 0.52,
+                sem_floor_cross: 0.42,
+                warn_floor: 0.82,
+                dedup_floor: 0.985,
+            }
+        }
+    }
+}
+
 /// Contiguous in-memory f16 vector pool for sub-millisecond SIMD-friendly cosine similarity.
 pub struct VectorPool {
     dim: usize,
+    model_fp: String,
     slots: Vec<VecSlot>,
     /// Flat row-major buffer of length `slots.len() * dim`.
     data: Vec<f16>,
     id_to_idx: HashMap<String, usize>,
+    calibration: PoolCalibration,
 }
 
 impl VectorPool {
     pub fn new(dim: usize) -> Self {
+        Self::new_for_model(dim, "")
+    }
+
+    pub fn new_for_model(dim: usize, model_fp: &str) -> Self {
         Self {
             dim,
+            model_fp: model_fp.to_string(),
             slots: Vec::new(),
             data: Vec::new(),
             id_to_idx: HashMap::new(),
+            calibration: PoolCalibration::default_for_model(model_fp),
         }
+    }
+
+    pub fn calibration(&self) -> PoolCalibration {
+        self.calibration
+    }
+
+    /// Calibrate semantic and conflict floors from pairwise cosine distribution of active non-private vectors.
+    pub fn recalibrate(&mut self) {
+        if self.model_fp.starts_with("test-hash:") || self.dim == 0 {
+            self.calibration = PoolCalibration::default_for_model(&self.model_fp);
+            return;
+        }
+        let pub_indices: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !crate::scope::is_private_scope(&s.scope))
+            .map(|(i, _)| i)
+            .collect();
+        let n = pub_indices.len();
+        if n < 6 {
+            self.calibration = PoolCalibration::default_for_model(&self.model_fp);
+            return;
+        }
+
+        // Sample up to ~1000 distinct non-private pairs deterministically (O(1000) dot products < 0.2ms)
+        let cap_nodes = n.min(48);
+        let step = (n / cap_nodes).max(1);
+        let sampled_nodes: Vec<usize> = pub_indices
+            .into_iter()
+            .step_by(step)
+            .take(cap_nodes)
+            .collect();
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for i in 0..sampled_nodes.len() {
+            let ia = sampled_nodes[i];
+            let a = &self.data[ia * self.dim..(ia + 1) * self.dim];
+            let a_f32: Vec<f32> = a.iter().map(|v| v.to_f32()).collect();
+            for &ib in &sampled_nodes[i + 1..] {
+                let b = &self.data[ib * self.dim..(ib + 1) * self.dim];
+                let cos = dot_f16_f32(b, &a_f32) as f64;
+                sum += cos;
+                sum_sq += cos * cos;
+                count += 1;
+            }
+        }
+        if count < 10 {
+            self.calibration = PoolCalibration::default_for_model(&self.model_fp);
+            return;
+        }
+        let mean = (sum / count as f64) as f32;
+        let var = ((sum_sq / count as f64) - (mean as f64) * (mean as f64)).max(1e-6);
+        let std = (var.sqrt()) as f32;
+        let sem_floor = (mean + 1.85 * std).clamp(0.48, 0.92);
+        let sem_floor_cross = (sem_floor - 0.10).clamp(0.40, 0.86);
+        let warn_floor = (mean + 3.20 * std).clamp(0.80, 0.96);
+        let r4 = |x: f32| (x * 1000.0).round() / 1000.0;
+        self.calibration = PoolCalibration {
+            pairs_sampled: count,
+            mean: r4(mean),
+            std: r4(std),
+            sem_floor: r4(sem_floor),
+            sem_floor_cross: r4(sem_floor_cross),
+            warn_floor: r4(warn_floor),
+            dedup_floor: 0.985,
+        };
     }
 
     pub fn len(&self) -> usize {
@@ -343,7 +507,7 @@ impl VectorPool {
     }
 
     pub fn load_from_store(store: &Store, model_fp: &str, dim: usize) -> Result<Self> {
-        let mut pool = Self::new(dim);
+        let mut pool = Self::new_for_model(dim, model_fp);
         if dim == 0 {
             return Ok(pool);
         }
@@ -377,6 +541,7 @@ impl VectorPool {
                 pool.id_to_idx.insert(id, idx);
             }
         }
+        pool.recalibrate();
         Ok(pool)
     }
 
@@ -485,7 +650,11 @@ impl VectorPool {
 
     /// Find nearest active claims in the exact same scope (real-time ingestion dedup & conflict gate).
     pub fn nearest_in_scope(&self, vec: &[f32], scope: &str, top_k: usize) -> Vec<(String, f32)> {
-        if self.dim == 0 || vec.len() != self.dim || self.slots.is_empty() {
+        if self.dim == 0
+            || vec.len() != self.dim
+            || self.slots.is_empty()
+            || crate::scope::is_private_scope(scope)
+        {
             return Vec::new();
         }
         let mut scored: Vec<(usize, f32)> = Vec::new();
@@ -495,7 +664,7 @@ impl VectorPool {
             }
             let slice = &self.data[idx * self.dim..(idx + 1) * self.dim];
             let cos = dot_f16_f32(slice, vec);
-            if cos >= 0.80 {
+            if cos >= 0.78 {
                 scored.push((idx, cos));
             }
         }
@@ -519,6 +688,9 @@ impl VectorPool {
         }
         let mut by_scope: HashMap<&str, Vec<usize>> = HashMap::new();
         for (idx, slot) in self.slots.iter().enumerate() {
+            if crate::scope::is_private_scope(&slot.scope) {
+                continue;
+            }
             by_scope.entry(slot.scope.as_str()).or_default().push(idx);
         }
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();

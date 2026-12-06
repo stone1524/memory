@@ -1,8 +1,10 @@
 //! Southbound off-hot-path async LLM distillation adapters with Two-Stage Conflict-Aware Adjudication:
 //! Compatible with OpenAI (and DeepSeek / Ollama / vLLM / SiliconFlow), Anthropic, and Gemini.
 
-use crate::core::{ClaimKind, CommitOp, CommitReq, MemoryError, Result};
+use crate::core::{ClaimKind, CommitOp, CommitReq, MemoryError, Result, estimate_tokens};
 use crate::engine::MemoryEngine;
+use crate::northbound::hooks::{is_private_path, redact_secrets};
+use crate::scope::is_private_scope;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,15 +34,15 @@ impl LlmConfig {
                 "gemini" => "https://generativelanguage.googleapis.com/v1beta".into(),
                 _ => "https://api.openai.com/v1/chat/completions".into(),
             });
-        let api_key = std::env::var("MEMORY_LLM_API_KEY")
-            .or_else(|_| std::env::var("OPENAI_API_KEY"))
-            .unwrap_or_default();
+        let api_key = std::env::var("MEMORY_LLM_API_KEY").unwrap_or_default();
         let model = std::env::var("MEMORY_LLM_MODEL").unwrap_or_else(|_| match provider.as_str() {
             "anthropic" => "claude-3-5-haiku-latest".into(),
             "gemini" => "gemini-2.5-flash".into(),
-            _ => "gpt-4o-mini".into(),
+            _ => "deepseek-chat".into(),
         });
-        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")
+        if api_key.trim().is_empty()
+            && !base_url.contains("127.0.0.1")
+            && !base_url.contains("localhost")
         {
             return Err(MemoryError::InvalidArgs(
                 "MEMORY_LLM_API_KEY is required for non-local distillation endpoints".into(),
@@ -55,17 +57,12 @@ impl LlmConfig {
     }
 
     /// Non-erroring probe for daemon background auto-distill and `memory doctor`.
-    /// Only returns `Some` when the user explicitly configured `MEMORY_LLM_API_KEY`, `OPENAI_API_KEY`,
-    /// or a local `MEMORY_LLM_BASE_URL` (localhost/127.0.0.1).
+    /// Strictly checks `MEMORY_LLM_API_KEY` or a local `MEMORY_LLM_BASE_URL` (never borrows `OPENAI_API_KEY`).
     pub fn from_env_optional() -> Option<Self> {
         let has_explicit = std::env::var("MEMORY_LLM_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .is_some()
-            || std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .is_some()
             || std::env::var("MEMORY_LLM_BASE_URL")
                 .ok()
                 .map(|u| u.contains("127.0.0.1") || u.contains("localhost"))
@@ -76,7 +73,7 @@ impl LlmConfig {
         Self::from_env().ok()
     }
 
-    /// Resolve LLM configuration with precedence: environment variables > `<data_dir>/config.toml`.
+    /// Resolve LLM configuration with precedence: `MEMORY_LLM_*` env vars > `<data_dir>/config.toml` (never `OPENAI_API_KEY`).
     pub fn resolve(data_dir: &std::path::Path) -> Result<Self> {
         let file_cfg = crate::config::load_config(data_dir);
         let provider = std::env::var("MEMORY_LLM_PROVIDER")
@@ -106,10 +103,9 @@ impl LlmConfig {
             .unwrap_or_else(|| match provider.as_str() {
                 "anthropic" => "https://api.anthropic.com/v1/messages".into(),
                 "gemini" => "https://generativelanguage.googleapis.com/v1beta".into(),
-                _ => "https://api.openai.com/v1/chat/completions".into(),
+                _ => "https://api.deepseek.com/chat/completions".into(),
             });
         let api_key = std::env::var("MEMORY_LLM_API_KEY")
-            .or_else(|_| std::env::var("OPENAI_API_KEY"))
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
@@ -135,9 +131,11 @@ impl LlmConfig {
             .unwrap_or_else(|| match provider.as_str() {
                 "anthropic" => "claude-3-5-haiku-latest".into(),
                 "gemini" => "gemini-2.5-flash".into(),
-                _ => "gpt-4o-mini".into(),
+                _ => "deepseek-chat".into(),
             });
-        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")
+        if api_key.trim().is_empty()
+            && !base_url.contains("127.0.0.1")
+            && !base_url.contains("localhost")
         {
             return Err(MemoryError::InvalidArgs(
                 "MEMORY_LLM_API_KEY (or config.toml [llm].api_key) is required for non-local endpoints"
@@ -150,6 +148,62 @@ impl LlmConfig {
             api_key,
             model,
         })
+    }
+
+    /// Live 4s endpoint reachability probe used by `memory doctor`.
+    pub async fn probe_live(&self) -> (bool, Option<String>) {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+        else {
+            return (false, Some("reqwest client init failed".into()));
+        };
+        let res = match self.provider.as_str() {
+            "anthropic" => {
+                let body = json!({
+                    "model": self.model,
+                    "max_tokens": 1,
+                    "messages": [{ "role": "user", "content": "ping" }]
+                });
+                client
+                    .post(&self.base_url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body)
+                    .send()
+                    .await
+            }
+            "gemini" => {
+                let url = format!(
+                    "{}/models/{}:generateContent?key={}",
+                    self.base_url.trim_end_matches('/'),
+                    self.model,
+                    self.api_key
+                );
+                let body = json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
+                    "generationConfig": { "maxOutputTokens": 1 }
+                });
+                client.post(url).json(&body).send().await
+            }
+            _ => {
+                let body = json!({
+                    "model": self.model,
+                    "max_tokens": 1,
+                    "messages": [{ "role": "user", "content": "ping" }]
+                });
+                let mut req = client.post(&self.base_url).json(&body);
+                if !self.api_key.is_empty() {
+                    req = req.bearer_auth(&self.api_key);
+                }
+                req.send().await
+            }
+        };
+        match res {
+            Ok(resp) if resp.status().is_success() => (true, None),
+            Ok(resp) => (false, Some(format!("HTTP {}", resp.status()))),
+            Err(e) => (false, Some(e.to_string())),
+        }
     }
 
     /// Non-erroring probe checking both environment variables and `<data_dir>/config.toml`.
@@ -175,6 +229,9 @@ pub struct DistilledClaim {
     pub c: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional freshness window in days for transient stage `fact`/`decision` (`null` for permanent `rule`/`pitfall`).
+    #[serde(default)]
+    pub valid_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,9 +259,12 @@ pub struct GrayZoneCandidate {
 }
 
 const DISTILL_SYSTEM_PROMPT: &str = r#"You distill raw AI session transcripts into zero-prose atomic memory claims.
-Return ONLY a strict JSON array: [{"k":"rule|decision|pitfall|workflow|fact","s":"global|proj:<name>|domain:<topic>","c":"compact 20-160 token atomic claim","tags":["t1"]}].
-Use the provided default_scope for project-specific items, and "global" ONLY for cross-project user-wide rules/preferences.
-Skip ephemeral chatter, greetings, or temporary debug noise. Return [] if nothing is durable."#;
+Return ONLY a strict JSON array: [{"k":"rule|decision|pitfall|workflow|fact","s":"global|proj:<name>|domain:<topic>","c":"compact 20-160 token atomic claim","tags":["t1"],"valid_days":null}].
+Rules:
+- Use the provided default_scope for project-specific items, and "global" ONLY for cross-project user-wide rules/preferences.
+- NEVER emit `private` or `private:*` scopes, and NEVER include API keys, passwords, tokens, or `95_Private` paths.
+- `rule` and `pitfall` are permanent (`"valid_days": null`). For temporary stage progress/status `fact` or short-lived `decision`, set `"valid_days"` between 14 and 90.
+- Skip ephemeral chatter, greetings, or temporary debug noise. Return [] if nothing is durable."#;
 
 const ADJUDICATE_SYSTEM_PROMPT: &str = r#"You adjudicate gray-zone memory candidates against existing active claims in the same scope.
 For each item `idx`, decide ONE action:
@@ -299,27 +359,58 @@ async fn call_llm_raw(cfg: &LlmConfig, system_prompt: &str, user_prompt: &str) -
     Ok(content_str)
 }
 
+/// Deterministic gate filtering & scrubbing LLM-distilled candidates before storage.
+pub fn sanitize_distilled_candidates(
+    raw_cands: Vec<DistilledClaim>,
+    default_scope: &str,
+) -> Vec<DistilledClaim> {
+    let mut out = Vec::with_capacity(raw_cands.len());
+    for mut item in raw_cands {
+        if item.s.trim().is_empty() {
+            item.s = default_scope.to_string();
+        } else {
+            item.s = item.s.trim().to_string();
+        }
+        if is_private_scope(&item.s) || is_private_path(&item.c) {
+            continue;
+        }
+        let scrubbed = redact_secrets(item.c.trim());
+        let ch_count = scrubbed.chars().count();
+        if !(12..=600).contains(&ch_count) || estimate_tokens(&scrubbed) > 220 {
+            continue;
+        }
+        item.c = scrubbed;
+        if matches!(
+            item.k,
+            ClaimKind::Rule | ClaimKind::Pitfall | ClaimKind::Doc
+        ) {
+            item.valid_days = None;
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// Stage 1: Extract atomic claim candidates anchored to `scope_hint`.
 pub async fn extract_distill_candidates(
     cfg: &LlmConfig,
     raw_context: &str,
     scope_hint: &str,
 ) -> Result<Vec<DistilledClaim>> {
+    if is_private_scope(scope_hint) || is_private_path(raw_context) {
+        return Ok(Vec::new());
+    }
     let default_scope = if scope_hint.trim().is_empty() {
         "global"
     } else {
         scope_hint.trim()
     };
-    let user_prompt = format!("default_scope: {default_scope}\n\n{raw_context}");
+    let clean_raw = redact_secrets(raw_context);
+    let user_prompt = format!("default_scope: {default_scope}\n\n{clean_raw}");
     let content_str = call_llm_raw(cfg, DISTILL_SYSTEM_PROMPT, &user_prompt).await?;
     let json_slice = extract_json_array(&content_str);
-    let mut parsed: Vec<DistilledClaim> = serde_json::from_str(json_slice).unwrap_or_default();
-    for item in &mut parsed {
-        if item.s.trim().is_empty() {
-            item.s = default_scope.to_string();
-        }
-    }
-    Ok(parsed)
+    let parsed: Vec<DistilledClaim> = serde_json::from_str(json_slice).unwrap_or_default();
+    Ok(sanitize_distilled_candidates(parsed, default_scope))
 }
 
 /// Backward-compatible wrapper returning direct `CommitOp::Add` ops.
@@ -383,7 +474,17 @@ pub async fn call_conflict_adjudicator_llm(
     Ok(out)
 }
 
+fn ttl_from_valid_days(kind: ClaimKind, valid_days: Option<u32>) -> Option<i64> {
+    if matches!(kind, ClaimKind::Rule | ClaimKind::Pitfall | ClaimKind::Doc) {
+        return None;
+    }
+    valid_days
+        .filter(|&d| d > 0)
+        .map(|d| (d.min(3650) as i64) * 86_400)
+}
+
 fn claim_to_add_op(d: DistilledClaim) -> CommitOp {
+    let ttl_s = ttl_from_valid_days(d.k, d.valid_days);
     CommitOp::Add {
         k: d.k,
         s: d.s,
@@ -392,7 +493,7 @@ fn claim_to_add_op(d: DistilledClaim) -> CommitOp {
         sup: Vec::new(),
         dep: Vec::new(),
         rel: Vec::new(),
-        ttl_s: None,
+        ttl_s,
         conf: Some(0.9),
     }
 }
@@ -405,6 +506,9 @@ pub fn probe_gray_zone_candidates(
 ) -> Vec<GrayZoneCandidate> {
     let mut gray = Vec::new();
     for (idx, cand) in candidates.iter().enumerate() {
+        if is_private_scope(&cand.s) {
+            continue;
+        }
         let Some(vec) = precomputed_vecs.get(idx).and_then(|v| v.as_ref()) else {
             continue;
         };
@@ -421,6 +525,9 @@ pub fn probe_gray_zone_candidates(
                 continue;
             }
             if let Ok(Some(stored)) = engine.store.get_claim_by_id(&nid) {
+                if is_private_scope(&stored.scope) {
+                    continue;
+                }
                 let human_rule = stored.kind == ClaimKind::Rule
                     && !engine.store.was_authored_by_distiller(&stored.id);
                 details.push(ConflictNeighbor {
@@ -485,6 +592,7 @@ pub fn apply_conflict_verdicts(
                         None => {}
                     }
                 }
+                let ttl_s = ttl_from_valid_days(cand.k, cand.valid_days);
                 ops.push(CommitOp::Add {
                     k: cand.k,
                     s: cand.s,
@@ -493,7 +601,7 @@ pub fn apply_conflict_verdicts(
                     sup,
                     dep: Vec::new(),
                     rel,
-                    ttl_s: None,
+                    ttl_s,
                     conf: Some(0.9),
                 });
             }
@@ -503,6 +611,7 @@ pub fn apply_conflict_verdicts(
                     .filter(|id| valid_neighbors.contains_key(id.as_str()))
                     .map(|id| format!("con:{id}"))
                     .collect();
+                let ttl_s = ttl_from_valid_days(cand.k, cand.valid_days);
                 ops.push(CommitOp::Add {
                     k: cand.k,
                     s: cand.s,
@@ -511,7 +620,7 @@ pub fn apply_conflict_verdicts(
                     sup: Vec::new(),
                     dep: Vec::new(),
                     rel,
-                    ttl_s: None,
+                    ttl_s,
                     conf: Some(0.85),
                 });
             }
@@ -521,6 +630,7 @@ pub fn apply_conflict_verdicts(
                     .filter(|id| valid_neighbors.contains_key(id.as_str()))
                     .cloned()
                     .collect();
+                let ttl_s = ttl_from_valid_days(cand.k, cand.valid_days);
                 ops.push(CommitOp::Add {
                     k: cand.k,
                     s: cand.s,
@@ -529,7 +639,7 @@ pub fn apply_conflict_verdicts(
                     sup: Vec::new(),
                     dep: Vec::new(),
                     rel,
-                    ttl_s: None,
+                    ttl_s,
                     conf: Some(0.9),
                 });
             }
@@ -628,7 +738,15 @@ pub async fn run_distill_batch(
             let ops = apply_conflict_verdicts(candidates, &gray, &verdicts);
             if !ops.is_empty() {
                 let count = ops.len();
-                let _ = engine.commit(CommitReq { ops }, "distiller")?;
+                let cresp = engine.commit(CommitReq { ops }, "distiller")?;
+                for r in &cresp.res {
+                    if r.dedup != Some(true) {
+                        let _ = engine.store.conn.execute(
+                            "UPDATE claims SET episode_id = ?1 WHERE id = ?2 AND episode_id IS NULL",
+                            params![eid, r.i],
+                        );
+                    }
+                }
                 claims_added += count;
             }
         }
@@ -737,10 +855,15 @@ pub async fn run_distill_batch_off_lock(
             let mut guard = engine.lock().await;
             if let Some((req, pre)) = commit_req {
                 let count = req.ops.len();
-                if guard
-                    .commit_with_precomputed(req, "daemon-distill", pre)
-                    .is_ok()
-                {
+                if let Ok(cresp) = guard.commit_with_precomputed(req, "daemon-distill", pre) {
+                    for r in &cresp.res {
+                        if r.dedup != Some(true) {
+                            let _ = guard.store.conn.execute(
+                                "UPDATE claims SET episode_id = ?1 WHERE id = ?2 AND episode_id IS NULL",
+                                params![eid, r.i],
+                            );
+                        }
+                    }
                     claims_added += count;
                 }
             }
@@ -836,6 +959,9 @@ pub async fn run_compact_claims(
             "SELECT id, scope, claim, token_est, kind FROM claims
              WHERE invalidated_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?1)
+               AND kind != 6
+               AND lower(scope) != 'private'
+               AND lower(scope) NOT LIKE 'private:%'
                AND token_est >= ?2
              ORDER BY token_est DESC
              LIMIT ?3",
@@ -955,7 +1081,7 @@ pub fn apply_pair_adjudications(
         let a_human_rule = a_kind == ClaimKind::Rule
             && tx
                 .query_row(
-                    "SELECT COUNT(*) FROM audit_log WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
+                    "SELECT COUNT(*) FROM audit_chain WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
                     params![aid],
                     |r| r.get::<_, i64>(0),
                 )
@@ -964,7 +1090,7 @@ pub fn apply_pair_adjudications(
         let b_human_rule = b_kind == ClaimKind::Rule
             && tx
                 .query_row(
-                    "SELECT COUNT(*) FROM audit_log WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
+                    "SELECT COUNT(*) FROM audit_chain WHERE target = ?1 AND op IN ('add','distill','compact') AND agent NOT LIKE '%distill%'",
                     params![bid],
                     |r| r.get::<_, i64>(0),
                 )

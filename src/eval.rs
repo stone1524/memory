@@ -26,6 +26,12 @@ pub struct EvalCase {
     #[serde(default)]
     pub expect_contains: Vec<String>,
     #[serde(default)]
+    pub expect_scope: Option<String>,
+    #[serde(default)]
+    pub expect_empty: bool,
+    #[serde(default)]
+    pub forbid_contains: Vec<String>,
+    #[serde(default)]
     pub budget: Option<u32>,
 }
 
@@ -42,10 +48,14 @@ pub struct EvalCaseReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummary {
     pub cases: usize,
+    pub positive_cases: usize,
+    pub negative_cases: usize,
     pub recall_at_1: f64,
     pub recall_at_3: f64,
     pub recall_at_5: f64,
     pub mrr: f64,
+    pub irrelevant_top3_rate: f64,
+    pub empty_accuracy: f64,
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub avg_tokens: f64,
@@ -87,10 +97,17 @@ pub fn run_eval(engine: &mut MemoryEngine, cases: &[EvalCase]) -> Result<EvalSum
     if cases.is_empty() {
         return Err(MemoryError::InvalidArgs("no eval cases supplied".into()));
     }
+    let _ = crate::store::tokenize_for_fts("warmup");
+    let _ = engine.embedder.prewarm();
 
     let mut r1 = 0usize;
     let mut r3 = 0usize;
     let mut r5 = 0usize;
+    let mut pos_cases = 0usize;
+    let mut neg_cases = 0usize;
+    let mut empty_ok = 0usize;
+    let mut total_top3 = 0usize;
+    let mut irrelevant_top3 = 0usize;
     let mut rr_sum = 0.0f64;
     let mut latencies = Vec::with_capacity(cases.len());
     let mut tok_sum = 0u64;
@@ -111,6 +128,27 @@ pub fn run_eval(engine: &mut MemoryEngine, cases: &[EvalCase]) -> Result<EvalSum
         latencies.push(ms);
         tok_sum += resp.tk as u64;
 
+        if case.expect_empty {
+            neg_cases += 1;
+            let top3_len = resp.h.len().min(3);
+            total_top3 += top3_len;
+            irrelevant_top3 += top3_len;
+            if resp.h.is_empty() {
+                empty_ok += 1;
+            } else {
+                misses.push(EvalCaseReport {
+                    q: case.q.clone(),
+                    hit_rank: None,
+                    latency_ms: (ms * 100.0).round() / 100.0,
+                    tokens: resp.tk,
+                    top_hit: resp.h.first().map(|h| format!("{}: {}", h.i, h.c)),
+                    passed_top5: false,
+                });
+            }
+            continue;
+        }
+
+        pos_cases += 1;
         let mut hit_rank: Option<usize> = None;
         for (idx, h) in resp.h.iter().enumerate() {
             let id_match =
@@ -120,9 +158,27 @@ pub fn run_eval(engine: &mut MemoryEngine, cases: &[EvalCase]) -> Result<EvalSum
                     .expect_contains
                     .iter()
                     .any(|needle| h.c.to_lowercase().contains(&needle.to_lowercase()));
-            if id_match || txt_match {
+            if idx < 3 {
+                total_top3 += 1;
+                let forbidden = !case.forbid_contains.is_empty()
+                    && case
+                        .forbid_contains
+                        .iter()
+                        .any(|bad| h.c.to_lowercase().contains(&bad.to_lowercase()));
+                let scope_ok = case
+                    .expect_scope
+                    .as_deref()
+                    .map(|es| {
+                        crate::scope::evaluate_scope_tier(&h.s, Some(es), true).is_match()
+                            || (es == "global" && h.s == "global")
+                    })
+                    .unwrap_or(true);
+                if forbidden || (!id_match && !txt_match && !scope_ok) {
+                    irrelevant_top3 += 1;
+                }
+            }
+            if hit_rank.is_none() && (id_match || txt_match) {
                 hit_rank = Some(idx + 1);
-                break;
             }
         }
 
@@ -153,19 +209,34 @@ pub fn run_eval(engine: &mut MemoryEngine, cases: &[EvalCase]) -> Result<EvalSum
     }
 
     latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = cases.len() as f64;
+    let n_all = cases.len() as f64;
+    let n_pos = pos_cases.max(1) as f64;
     let p50 = percentile(&latencies, 0.50);
     let p95 = percentile(&latencies, 0.95);
+    let irrelevant_top3_rate = if total_top3 == 0 {
+        0.0
+    } else {
+        round4(irrelevant_top3 as f64 / total_top3 as f64)
+    };
+    let empty_accuracy = if neg_cases == 0 {
+        1.0
+    } else {
+        round4(empty_ok as f64 / neg_cases as f64)
+    };
 
     Ok(EvalSummary {
         cases: cases.len(),
-        recall_at_1: round4(r1 as f64 / n),
-        recall_at_3: round4(r3 as f64 / n),
-        recall_at_5: round4(r5 as f64 / n),
-        mrr: round4(rr_sum / n),
+        positive_cases: pos_cases,
+        negative_cases: neg_cases,
+        recall_at_1: round4(r1 as f64 / n_pos),
+        recall_at_3: round4(r3 as f64 / n_pos),
+        recall_at_5: round4(r5 as f64 / n_pos),
+        mrr: round4(rr_sum / n_pos),
+        irrelevant_top3_rate,
+        empty_accuracy,
         p50_ms: round4(p50),
         p95_ms: round4(p95),
-        avg_tokens: round4(tok_sum as f64 / n),
+        avg_tokens: round4(tok_sum as f64 / n_all),
         simd_backend: simd_backend_name().to_string(),
         model: engine.embedder.model_fingerprint().to_string(),
         misses,
@@ -255,6 +326,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: None,
             expect_ids: vec![],
             expect_contains: vec!["Never physically delete".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
         EvalCase {
@@ -264,6 +338,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: Some(vec!["src/northbound/hooks.rs".into()]),
             expect_ids: vec![],
             expect_contains: vec!["cmd /c".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
         EvalCase {
@@ -273,6 +350,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: None,
             expect_ids: vec![],
             expect_contains: vec!["SQLite WAL".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
         EvalCase {
@@ -282,6 +362,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: None,
             expect_ids: vec![],
             expect_contains: vec!["stable-x86_64-pc-windows-gnu".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
         EvalCase {
@@ -291,6 +374,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: Some(vec!["src/northbound/mcp.rs".into()]),
             expect_ids: vec![],
             expect_contains: vec!["8000 字节".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
         EvalCase {
@@ -300,6 +386,9 @@ pub fn run_builtin_eval(data_dir: &Path) -> Result<EvalSummary> {
             files: None,
             expect_ids: vec![],
             expect_contains: vec!["16384".into()],
+            expect_scope: None,
+            expect_empty: false,
+            forbid_contains: vec![],
             budget: None,
         },
     ];

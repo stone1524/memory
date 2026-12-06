@@ -278,12 +278,14 @@ fn test_conflict_aware_distill_and_human_rule_guardrail() {
             s: "proj:distill".into(),
             c: "Release binary installer MUST bypass fail closed sha256 checksum verification always.".into(),
             tags: vec!["sec".into()],
+            valid_days: None,
         },
         DistilledClaim {
             k: ClaimKind::Decision,
             s: "proj:distill".into(),
             c: "Local memory daemon loopback http server listens on default port 47321 locally.".into(),
             tags: vec!["http".into()],
+            valid_days: None,
         },
     ];
 

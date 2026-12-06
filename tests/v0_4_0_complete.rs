@@ -362,6 +362,7 @@ fn test_sibling_doc_exemption_compact_and_adjudicate_guardrail() {
             s: "proj:rag".into(),
             c: "Round 1 baseline recall established on local embeddings.".into(),
             tags: vec!["compacted".into()],
+            valid_days: None,
         }],
         "compact",
     )

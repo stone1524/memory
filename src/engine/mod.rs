@@ -7,19 +7,21 @@ use crate::core::{
     RecallResp, Result, VERSION, estimate_tokens, gen_batch_id, gen_claim_id, now_unix,
     short_version,
 };
-use crate::scope::{ScopeTier, evaluate_scope_tier, parse_scope_filter, path_tag_boost};
+use crate::scope::{
+    ScopeTier, evaluate_scope_tier, is_private_scope, parse_scope_filter, path_tag_boost,
+};
 use crate::search::{Embedder, VectorPool, f32_to_f16_bytes};
-use crate::store::{Store, StoredClaim};
+use crate::store::{Store, StoredClaim, extract_primary_query_terms};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 const RRF_K: f32 = 60.0;
-const SEMANTIC_ONLY_FLOOR: f32 = 0.45;
 const DEDUP_COS_THRESHOLD: f32 = 0.985;
-const WARN_COS_THRESHOLD: f32 = 0.86;
 const DEFAULT_BUDGET_TOKENS: u32 = 800;
 const MAX_BUDGET_TOKENS: u32 = 16_000;
+const DOC_SECTION_MAX_TOKENS: u32 = 400;
 
 pub struct MemoryEngine {
     pub store: Store,
@@ -178,6 +180,9 @@ impl MemoryEngine {
             tx.commit()?;
         }
 
+        if !rebuild_all {
+            self.pool.recalibrate();
+        }
         if rebuild_all {
             self.pool = VectorPool::load_from_store(&self.store, &model_fp, dim)?;
         }
@@ -187,6 +192,7 @@ impl MemoryEngine {
             "rebuild_all": rebuild_all,
             "vecs_loaded": self.pool.len(),
             "model": model_fp,
+            "calibration": self.pool.calibration(),
         }))
     }
 
@@ -248,14 +254,18 @@ impl MemoryEngine {
         let want_explain = req.explain.unwrap_or(false);
         let mut cold_ids: HashSet<String> = HashSet::new();
 
-        // Direct ID lookup fast path (federates to cold archives when `hist = true`)
+        // Direct ID lookup fast path (federates to cold archives when `hist = true`; enforces sealed `private:*` guard)
         if let Some(ref ids) = req.ids {
             if !ids.is_empty() {
                 let mut claims = Vec::new();
                 let mut missing = Vec::new();
                 for id in ids {
                     if let Some(c) = self.store.get_claim_by_id(id)? {
-                        claims.push(c);
+                        if evaluate_scope_tier(&c.scope, scope_filter.as_deref(), strict_scope)
+                            .is_match()
+                        {
+                            claims.push(c);
+                        }
                     } else if hist {
                         missing.push(id.clone());
                     }
@@ -265,15 +275,20 @@ impl MemoryEngine {
                         .store
                         .search_cold_archives(None, Some(&missing), missing.len())?
                     {
-                        cold_ids.insert(c.id.clone());
-                        claims.push(c);
+                        if evaluate_scope_tier(&c.scope, scope_filter.as_deref(), strict_scope)
+                            .is_match()
+                        {
+                            cold_ids.insert(c.id.clone());
+                            claims.push(c);
+                        }
                     }
                 }
                 return self.pack_hits(claims, None, None, &cold_ids, budget, hist, now);
             }
         }
 
-        let query_text = req.q.as_deref().unwrap_or("").trim();
+        let raw_query_text = req.q.as_deref().unwrap_or("").trim();
+        let query_text = strip_query_wrapper(raw_query_text);
         let superseded = if hist {
             HashSet::new()
         } else {
@@ -335,10 +350,18 @@ impl MemoryEngine {
         }
 
         // Phase 1: Two-channel weighted rank retrieval WITHOUT fetching claim bodies
+        let cal = self.pool.calibration();
+        let query_has_cjk = has_cjk_chars(query_text);
+        let phase1_sem_floor = if query_has_cjk {
+            cal.sem_floor
+        } else {
+            cal.sem_floor_cross
+        };
+
         let lex_hits = self.store.fts_top_rowids_weighted(query_text, 100)?;
         let sem_hits = if self.embedder.is_semantic() && !self.pool.is_empty() {
             let qvec_opt = match precomputed_qvec {
-                Some(v) if !v.is_empty() => Some(v),
+                Some(v) if !v.is_empty() && query_text == raw_query_text => Some(v),
                 _ => self
                     .embedder
                     .encode_query(query_text)
@@ -355,29 +378,24 @@ impl MemoryEngine {
             Vec::new()
         };
 
-        let is_e5 = self.embedder.model_fingerprint().contains("e5");
         let mut lex_rank: HashMap<i64, usize> = HashMap::with_capacity(lex_hits.len());
         let mut sem_info: HashMap<i64, (usize, f32)> = HashMap::with_capacity(sem_hits.len());
         let mut rrf_scores: HashMap<i64, f32> = HashMap::with_capacity(128);
 
         for (rank, (rowid, _bm25, is_primary)) in lex_hits.iter().enumerate() {
             lex_rank.insert(*rowid, rank + 1);
-            let weight = if *is_primary { 1.0 } else { 0.45 };
+            let weight = if *is_primary { 1.0 } else { 0.40 };
             *rrf_scores.entry(*rowid).or_default() += weight / (RRF_K + (rank + 1) as f32);
         }
         for (rank, (rowid, _id, cos)) in sem_hits.iter().enumerate() {
-            // Semantic-only hits must pass cosine floor to prevent centroid noise.
-            if !lex_rank.contains_key(rowid) && *cos < SEMANTIC_ONLY_FLOOR {
+            // Semantic-only hits must pass calibrated cosine floor to prevent centroid noise.
+            if !lex_rank.contains_key(rowid) && *cos < phase1_sem_floor {
                 continue;
             }
             sem_info.insert(*rowid, (rank + 1, *cos));
-            // Calibrate narrow-cone E5 cosine magnitude so high-margin semantic hits decisively win
-            let cos_norm = if is_e5 {
-                ((*cos - 0.78) / 0.22).clamp(0.0, 1.0)
-            } else {
-                cos.clamp(0.0, 1.0)
-            };
-            let sem_weight = 0.80 + 0.40 * cos_norm;
+            let denom = (1.0 - phase1_sem_floor).max(0.08);
+            let cos_norm = ((*cos - phase1_sem_floor) / denom).clamp(0.0, 1.0);
+            let sem_weight = 0.80 + 0.45 * cos_norm;
             *rrf_scores.entry(*rowid).or_default() += sem_weight / (RRF_K + (rank + 1) as f32);
         }
 
@@ -404,7 +422,7 @@ impl MemoryEngine {
             }
         }
 
-        let mut filtered = filter_claims(
+        let candidates = filter_claims(
             raw_claims,
             &req,
             scope_filter.as_deref(),
@@ -415,18 +433,77 @@ impl MemoryEngine {
         );
 
         let exact_tokens = extract_exact_code_tokens(query_text);
+        let q_prim_terms = extract_primary_query_terms(query_text);
         let q_low = query_text.to_lowercase();
+        let is_test_hash = self.embedder.model_fingerprint().starts_with("test-hash:");
+        let is_real_semantic = self.embedder.is_semantic() && !is_test_hash;
 
-        // Apply kind priority, Dual-Tier scope affinity, exact-token bonus, path:<glob> & ACT-R utility
-        let mut final_scores: HashMap<String, f32> = HashMap::with_capacity(filtered.len());
+        // Apply Relevance Gate, kind priority, Dual-Tier scope affinity, term coverage, & capped hit_boost
+        let mut filtered: Vec<StoredClaim> = Vec::with_capacity(candidates.len());
+        let mut final_scores: HashMap<String, f32> = HashMap::with_capacity(candidates.len());
         let mut explains: HashMap<String, crate::core::RecallExplain> = if want_explain {
-            HashMap::with_capacity(filtered.len())
+            HashMap::with_capacity(candidates.len())
         } else {
             HashMap::new()
         };
 
-        for c in &filtered {
+        for c in candidates {
             let is_cold = cold_ids.contains(&c.id);
+            let claim_low = c.claim.to_lowercase();
+            let hay_low = format!(
+                "{} {} {}",
+                claim_low,
+                c.scope.to_lowercase(),
+                c.tags.join(" ").to_lowercase()
+            );
+            let ident_boost =
+                if (!q_low.is_empty() && q_low.chars().count() >= 3 && claim_low.contains(&q_low))
+                    || exact_tokens.iter().any(|t| hay_low.contains(t.as_str()))
+                {
+                    1.25
+                } else {
+                    1.0
+                };
+
+            let matched_prim = q_prim_terms
+                .iter()
+                .filter(|t| hay_low.contains(t.as_str()))
+                .count();
+            let cov = if q_prim_terms.is_empty() {
+                1.0
+            } else {
+                matched_prim as f32 / (q_prim_terms.len() as f32)
+            };
+
+            let cos_opt = sem_info.get(&c.rowid).map(|(_, cs)| *cs);
+            if !is_cold {
+                if is_real_semantic {
+                    let claim_has_cjk = has_cjk_chars(&c.claim);
+                    let eff_floor = if query_has_cjk == claim_has_cjk {
+                        cal.sem_floor
+                    } else {
+                        cal.sem_floor_cross
+                    };
+                    let passes_gate = ident_boost > 1.0
+                        || cos_opt.map(|cs| cs >= eff_floor).unwrap_or(false)
+                        || (q_prim_terms.len() == 1 && matched_prim == 1)
+                        || (matched_prim >= 2
+                            && (cov >= 0.40
+                                || cos_opt.map(|cs| cs >= eff_floor - 0.10).unwrap_or(true)))
+                        || (matched_prim == 1
+                            && cos_opt.map(|cs| cs >= eff_floor - 0.06).unwrap_or(false));
+                    if !passes_gate {
+                        continue;
+                    }
+                } else if !is_test_hash
+                    && q_prim_terms.len() >= 3
+                    && matched_prim <= 1
+                    && ident_boost <= 1.0
+                {
+                    continue;
+                }
+            }
+
             let base = if is_cold {
                 0.012
             } else {
@@ -438,7 +515,9 @@ impl MemoryEngine {
                 .get(&c.id)
                 .map(|(n, _)| *n as i64)
                 .unwrap_or(0);
-            let hit_boost = 1.0 + 0.08 * (1.0 + (c.hit_count + pending_extra) as f32).ln();
+            // Gentle tie-break boost capped at <= 1.05 to avoid runaway popularity feedback loops.
+            let hit_boost =
+                (1.0 + 0.015 * (1.0 + (c.hit_count + pending_extra) as f32).ln()).min(1.05);
             let decay = if c.kind.immune_to_decay() {
                 1.0
             } else {
@@ -457,21 +536,14 @@ impl MemoryEngine {
                 1.0
             };
             let path_boost = path_tag_boost(&c.tags, query_text, req.files.as_deref());
-            let claim_low = c.claim.to_lowercase();
-            let ident_boost =
-                if (!q_low.is_empty() && q_low.chars().count() >= 4 && claim_low.contains(&q_low))
-                    || exact_tokens.iter().any(|t| claim_low.contains(t.as_str()))
-                {
-                    1.20
-                } else {
-                    1.0
-                };
+            let cov_boost = 0.80 + 0.40 * cov;
             let kind_boost = c.kind.retrieval_boost();
             let sc = base
                 * kind_boost
                 * tier_boost
                 * path_boost
                 * ident_boost
+                * cov_boost
                 * hit_boost
                 * decay
                 * c.confidence.clamp(0.2, 1.0);
@@ -498,6 +570,7 @@ impl MemoryEngine {
                     },
                 );
             }
+            filtered.push(c);
         }
 
         filtered.sort_unstable_by(|a, b| {
@@ -505,6 +578,19 @@ impl MemoryEngine {
             let sb = final_scores.get(&b.id).copied().unwrap_or(0.0);
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
+
+        // Relative tail cutoff: drop low-confidence trailing hits below 38% of Top-1 score.
+        if is_real_semantic
+            && let Some(first) = filtered.first()
+            && let Some(&top_sc) = final_scores.get(&first.id)
+            && top_sc > 0.0
+        {
+            let min_keep = top_sc * 0.38;
+            filtered.retain(|c| {
+                cold_ids.contains(&c.id)
+                    || final_scores.get(&c.id).copied().unwrap_or(0.0) >= min_keep
+            });
+        }
 
         // Optional 1-hop graph expansion (`depends_on` / `relates_to`) from Top-5 seeds
         if hop > 0 && !filtered.is_empty() {
@@ -569,6 +655,7 @@ impl MemoryEngine {
 
         let ids: Vec<String> = packed.iter().map(|c| c.id.clone()).collect();
         let mut edges_map = self.store.load_edges_for_ids(&ids)?;
+        let mut doc_parents = self.store.load_doc_parents_for_ids(&ids)?;
 
         // Accumulate ACT-R hit_count in memory (flushed in one transaction periodically & on shutdown)
         // so hot-path recall stays 100% read-only with zero SQLite write amplification.
@@ -587,6 +674,9 @@ impl MemoryEngine {
                     .and_then(|m| m.get(&c.id).copied())
                     .map(|v| (v * 10_000.0).round() / 10_000.0);
                 let rel = edges_map.remove(&c.id).unwrap_or_default();
+                let toc = doc_parents
+                    .remove(&c.id)
+                    .map(|(pid, pclaim)| format!("{pclaim} ({pid})"));
                 let is_cold = cold_ids.contains(&c.id);
                 let ex = explains.and_then(|m| m.get(&c.id).cloned());
                 RecallHit {
@@ -602,6 +692,7 @@ impl MemoryEngine {
                     inv: if hist { c.invalidated_at } else { None },
                     cold: if is_cold { Some(true) } else { None },
                     ex,
+                    toc,
                 }
             })
             .collect();
@@ -669,6 +760,44 @@ impl MemoryEngine {
             Some(v) if v.len() == req.ops.len() => v,
             _ => Self::precompute_commit_vecs(self.embedder.as_ref(), &req),
         };
+        type PreparedDoc = (
+            String,
+            Vec<(String, ClaimKind, String)>,
+            Option<Vec<f32>>,
+            Vec<Option<Vec<f32>>>,
+        );
+        let mut doc_prepared: HashMap<usize, PreparedDoc> = HashMap::new();
+        for (idx, op) in req.ops.iter().enumerate() {
+            if let CommitOp::Doc {
+                slug, title, body, ..
+            } = op
+            {
+                let (parent_summary, sections) =
+                    split_doc_into_sections(slug.trim(), title.trim(), body.trim());
+                let (pvec, svecs) = if self.embedder.is_semantic() {
+                    let mut all_texts = Vec::with_capacity(1 + sections.len());
+                    all_texts.push(parent_summary.clone());
+                    for (_, _, stext) in &sections {
+                        all_texts.push(stext.clone());
+                    }
+                    match self.embedder.encode_passages(&all_texts) {
+                        Ok(mut vs) if vs.len() == all_texts.len() => {
+                            let rest = vs.split_off(1);
+                            (vs.into_iter().next(), rest.into_iter().map(Some).collect())
+                        }
+                        _ => (None, vec![None; sections.len()]),
+                    }
+                } else {
+                    (None, vec![None; sections.len()])
+                };
+                doc_prepared.insert(idx, (parent_summary, sections, pvec, svecs));
+            }
+        }
+        let warn_cos_floor = self.pool.calibration().warn_floor;
+        let has_non_episode = req
+            .ops
+            .iter()
+            .any(|op| !matches!(op, CommitOp::Episode { .. }));
 
         // Track pool mutations to apply ONLY after SQLite transaction commits cleanly.
         enum PoolDelta {
@@ -769,7 +898,7 @@ impl MemoryEngine {
                             }
                             let new_id_preview_idx = results.len();
                             for (near_id, cos) in neighbors {
-                                if cos >= WARN_COS_THRESHOLD && !sup.contains(&near_id) {
+                                if cos >= warn_cos_floor && !sup.contains(&near_id) {
                                     let near_c: String = tx
                                         .query_row(
                                             "SELECT claim FROM claims WHERE id = ?1",
@@ -1188,6 +1317,225 @@ impl MemoryEngine {
                             batch: None,
                         });
                     }
+                    CommitOp::Doc {
+                        slug,
+                        s,
+                        title: _,
+                        body,
+                        tags,
+                        expected_v,
+                        sup,
+                    } => {
+                        let clean_slug = slug.trim();
+                        let scope = s.trim();
+                        let clean_body = body.trim();
+                        if clean_slug.is_empty() || scope.is_empty() || clean_body.is_empty() {
+                            return Err(MemoryError::InvalidArgs(
+                                "doc requires non-empty `slug`, scope `s`, and `body`".into(),
+                            ));
+                        }
+                        let doc_ver = short_version(clean_body);
+                        let doc_tag = format!("doc:{clean_slug}");
+                        let like_pat = format!("%,{doc_tag},%");
+
+                        let existing_doc: Option<(String, String)> = tx
+                            .query_row(
+                                "SELECT id, version FROM claims
+                                 WHERE scope = ?1 AND kind = 6 AND invalidated_at IS NULL
+                                   AND (',' || tags_csv || ',') LIKE ?2
+                                 LIMIT 1",
+                                params![scope, like_pat],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+
+                        let mut sup_targets: Vec<String> = sup.clone();
+                        if let Some((old_doc_id, old_ver)) = existing_doc {
+                            if let Some(ev) = expected_v
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|x| !x.is_empty())
+                                && old_ver != ev
+                            {
+                                return Err(MemoryError::VersionConflict {
+                                    id: old_doc_id,
+                                    expected: ev.to_string(),
+                                    actual: old_ver,
+                                });
+                            }
+                            if old_ver == doc_ver && sup.is_empty() {
+                                tx.execute(
+                                    "UPDATE claims SET updated_at = ?1 WHERE id = ?2",
+                                    params![now, old_doc_id],
+                                )?;
+                                Store::append_audit_in_tx(
+                                    &tx,
+                                    agent,
+                                    "doc_dedup",
+                                    &old_doc_id,
+                                    true,
+                                    None,
+                                )?;
+                                results.push(CommitItemResult {
+                                    op: "doc".into(),
+                                    i: old_doc_id,
+                                    v: old_ver,
+                                    dedup: Some(true),
+                                    batch: None,
+                                });
+                                continue;
+                            }
+                            sup_targets.push(old_doc_id.clone());
+                            let mut child_stmt = tx.prepare(
+                                "SELECT dst_id FROM edges WHERE src_id = ?1 AND rel = 6",
+                            )?;
+                            for crow in child_stmt
+                                .query_map(params![old_doc_id], |r| r.get::<_, String>(0))?
+                            {
+                                sup_targets.push(crow?);
+                            }
+                        }
+
+                        let (parent_summary, sections, pvec_opt, svecs) =
+                            doc_prepared.remove(&idx).unwrap_or_else(|| {
+                                let (ps, secs) =
+                                    split_doc_into_sections(clean_slug, clean_slug, clean_body);
+                                let n = secs.len();
+                                (ps, secs, None, vec![None; n])
+                            });
+
+                        let mut all_tags: Vec<String> = vec![doc_tag];
+                        for t in tags {
+                            let clean_t = t.trim();
+                            if !clean_t.is_empty()
+                                && !all_tags.iter().any(|et| et.eq_ignore_ascii_case(clean_t))
+                            {
+                                all_tags.push(clean_t.to_string());
+                            }
+                        }
+                        let tags_csv = all_tags.join(",");
+                        let doc_id = gen_claim_id();
+                        let ptok = estimate_tokens(&parent_summary) as i64;
+
+                        tx.execute(
+                            "INSERT INTO claims(
+                                id, kind, scope, claim, tags_csv, token_est, confidence,
+                                valid_from, expires_at, invalidated_at, version, hit_count,
+                                last_hit_at, created_at, updated_at
+                            ) VALUES(?1,?2,?3,?4,?5,?6,1.0,?7,NULL,NULL,?8,0,NULL,?7,?7)",
+                            params![
+                                doc_id,
+                                ClaimKind::Doc.to_i64(),
+                                scope,
+                                parent_summary,
+                                tags_csv,
+                                ptok,
+                                now,
+                                doc_ver
+                            ],
+                        )?;
+                        let doc_rowid = tx.last_insert_rowid();
+                        Store::insert_fts_row(&tx, doc_rowid, &parent_summary, scope, &tags_csv)?;
+                        if let Some(pvec) = pvec_opt {
+                            let bytes = f32_to_f16_bytes(&pvec);
+                            tx.execute(
+                                "INSERT OR REPLACE INTO vectors(claim_id, model_fp, dim, vec_f16)
+                                 VALUES(?1, ?2, ?3, ?4)",
+                                params![
+                                    doc_id,
+                                    self.embedder.model_fingerprint(),
+                                    pvec.len() as i64,
+                                    bytes
+                                ],
+                            )?;
+                            pool_deltas.push(PoolDelta::Upsert(
+                                doc_rowid,
+                                doc_id.clone(),
+                                scope.to_string(),
+                                ClaimKind::Doc,
+                                pvec,
+                            ));
+                        }
+
+                        // Supersede prior doc, prior sections, and explicit legacy claim IDs
+                        let mut seen_sup = HashSet::new();
+                        for target in sup_targets {
+                            if !seen_sup.insert(target.clone()) {
+                                continue;
+                            }
+                            tx.execute(
+                                "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                                params![doc_id, EdgeRel::Supersedes.to_i64(), target, now],
+                            )?;
+                            tx.execute(
+                                "UPDATE claims SET invalidated_at = ?1, updated_at = ?1
+                                 WHERE id = ?2 AND invalidated_at IS NULL",
+                                params![now, target],
+                            )?;
+                            pool_deltas.push(PoolDelta::Remove(target));
+                        }
+
+                        // Insert child section claims linked via `HasSection`
+                        for ((_sec_heading, sec_kind, sec_text), svec_opt) in
+                            sections.into_iter().zip(svecs)
+                        {
+                            let sec_id = gen_claim_id();
+                            let sec_ver = short_version(&sec_text);
+                            let sec_tok = estimate_tokens(&sec_text) as i64;
+                            tx.execute(
+                                "INSERT INTO claims(
+                                    id, kind, scope, claim, tags_csv, token_est, confidence,
+                                    valid_from, expires_at, invalidated_at, version, hit_count,
+                                    last_hit_at, created_at, updated_at
+                                ) VALUES(?1,?2,?3,?4,?5,?6,0.98,?7,NULL,NULL,?8,0,NULL,?7,?7)",
+                                params![
+                                    sec_id,
+                                    sec_kind.to_i64(),
+                                    scope,
+                                    sec_text,
+                                    tags_csv,
+                                    sec_tok,
+                                    now,
+                                    sec_ver
+                                ],
+                            )?;
+                            let sec_rowid = tx.last_insert_rowid();
+                            Store::insert_fts_row(&tx, sec_rowid, &sec_text, scope, &tags_csv)?;
+                            tx.execute(
+                                "INSERT OR IGNORE INTO edges(src_id, rel, dst_id, created_at) VALUES(?1, ?2, ?3, ?4)",
+                                params![doc_id, EdgeRel::HasSection.to_i64(), sec_id, now],
+                            )?;
+                            if let Some(svec) = svec_opt {
+                                let bytes = f32_to_f16_bytes(&svec);
+                                tx.execute(
+                                    "INSERT OR REPLACE INTO vectors(claim_id, model_fp, dim, vec_f16)
+                                     VALUES(?1, ?2, ?3, ?4)",
+                                    params![
+                                        sec_id,
+                                        self.embedder.model_fingerprint(),
+                                        svec.len() as i64,
+                                        bytes
+                                    ],
+                                )?;
+                                pool_deltas.push(PoolDelta::Upsert(
+                                    sec_rowid,
+                                    sec_id,
+                                    scope.to_string(),
+                                    sec_kind,
+                                    svec,
+                                ));
+                            }
+                        }
+
+                        Store::append_audit_in_tx(&tx, agent, "doc_upsert", &doc_id, true, None)?;
+                        results.push(CommitItemResult {
+                            op: "doc".into(),
+                            i: doc_id,
+                            v: doc_ver,
+                            dedup: None,
+                            batch: None,
+                        });
+                    }
                 }
             }
 
@@ -1208,6 +1556,7 @@ impl MemoryEngine {
         }
 
         // Apply post-commit in-memory vector pool deltas
+        let had_pool_changes = !pool_deltas.is_empty();
         for delta in pool_deltas {
             match delta {
                 PoolDelta::Upsert(rowid, id, scope, kind, vec) => {
@@ -1215,6 +1564,9 @@ impl MemoryEngine {
                 }
                 PoolDelta::Remove(id) => self.pool.remove(&id),
             }
+        }
+        if had_pool_changes && self.pool.calibration().pairs_sampled == 0 && self.pool.len() >= 8 {
+            self.pool.recalibrate();
         }
 
         // Handle any cold-archive restores after primary transaction committed
@@ -1253,6 +1605,14 @@ impl MemoryEngine {
         }
 
         self.refresh_etag()?;
+
+        if has_non_episode {
+            let cfg = crate::config::load_config(&self.store.data_dir);
+            let export_dir = cfg.backup.export_dir.trim();
+            if !export_dir.is_empty() {
+                let _ = crate::backup::sync_markdown_export(&self.store, Path::new(export_dir));
+            }
+        }
 
         let warn_out = warnings
             .into_iter()
@@ -1309,6 +1669,7 @@ impl MemoryEngine {
                     "simd": crate::search::simd_backend_name(),
                     "db_bytes": db_bytes,
                     "queue": self.store.queue_count()?,
+                    "calibration": self.pool.calibration(),
                 })
             }
             OpsAction::Queue => {
@@ -1370,12 +1731,21 @@ impl MemoryEngine {
                     )?;
                     self.refresh_etag()?;
                 }
+                let cfg = crate::config::load_config(&self.store.data_dir);
+                let export_dir = cfg.backup.export_dir.trim();
+                let mut export_git_snap = false;
+                if !export_dir.is_empty() {
+                    let ep = Path::new(export_dir);
+                    let _ = crate::backup::sync_markdown_export(&self.store, ep);
+                    export_git_snap = crate::backup::snapshot_export_git(ep);
+                }
                 serde_json::json!({
                     "expired": rep.expired_marked,
                     "decayed": rep.decayed_archived,
                     "evicted_cold": rep.evicted_to_cold,
                     "cold_db": rep.cold_db,
-                    "wal_truncated": rep.wal_truncated
+                    "wal_truncated": rep.wal_truncated,
+                    "export_git_snapshot": export_git_snap,
                 })
             }
             OpsAction::Reindex => self.reindex_vectors(false)?,
@@ -1428,41 +1798,48 @@ impl MemoryEngine {
         }
 
         // 2. Unlinked same-scope active vector near-conflict pairs
-        // Calibrate floor for narrow-cone multilingual-e5 models (0.90) vs generic models (0.86),
-        // and exempt sibling sections of the same imported Markdown report (`[doc :: sec1]` vs `[doc :: sec2]`).
-        let near_floor = if self.embedder.model_fingerprint().contains("e5") {
-            0.90
-        } else {
-            WARN_COS_THRESHOLD
-        };
+        // Calibrate floor from corpus z-score distribution and require lexical overlap (or >=0.94 cos),
+        // exempting `private:*` scopes, `Doc` headers, and sibling sections of the same document.
+        let near_floor = self.pool.calibration().warn_floor;
         let remaining = limit.saturating_sub(items.len());
         let mut near_count = 0usize;
         if remaining > 0 {
             let near_pairs =
                 self.pool
-                    .find_near_conflict_pairs(near_floor, DEDUP_COS_THRESHOLD, remaining * 4);
+                    .find_near_conflict_pairs(near_floor, DEDUP_COS_THRESHOLD, remaining * 6);
             for (aid, bid, scope, cos) in near_pairs {
                 if items.len() >= limit {
                     break;
+                }
+                if is_private_scope(&scope) {
+                    continue;
                 }
                 let key = canon(&aid, &bid);
                 if !seen.insert(key) {
                     continue;
                 }
-                if self.store.has_any_edge_between(&aid, &bid)? {
+                if self.store.has_any_edge_between(&aid, &bid)?
+                    || self.store.has_shared_doc_parent(&aid, &bid)?
+                {
                     continue;
                 }
                 if let (Some(a), Some(b)) = (
                     self.store.get_claim_by_id(&aid)?,
                     self.store.get_claim_by_id(&bid)?,
                 ) {
-                    if a.invalidated_at.is_some() || b.invalidated_at.is_some() {
+                    if a.invalidated_at.is_some()
+                        || b.invalidated_at.is_some()
+                        || is_private_scope(&a.scope)
+                        || is_private_scope(&b.scope)
+                        || a.kind == ClaimKind::Doc
+                        || b.kind == ClaimKind::Doc
+                    {
                         continue;
                     }
-                    if a.kind == ClaimKind::Fact
-                        && b.kind == ClaimKind::Fact
-                        && are_sibling_doc_sections(&a.claim, &b.claim)
-                    {
+                    if are_sibling_doc_sections(&a.claim, &b.claim) {
+                        continue;
+                    }
+                    if cos < 0.94 && !has_meaningful_term_overlap(&a.claim, &b.claim) {
                         continue;
                     }
                     near_count += 1;
@@ -1489,6 +1866,195 @@ impl MemoryEngine {
             "near_count": near_count,
             "conflicts": items
         }))
+    }
+}
+
+/// Strip common Chinese/English conversational wrappers around a topic/title (`关于X的内容`, `那篇讲X的笔记`, etc.).
+pub fn strip_query_wrapper(q: &str) -> &str {
+    let trimmed = q.trim().trim_end_matches(['?', '？', '。', '！', '!']);
+    for prefix in ["关于", "那篇讲", "那篇"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            for suffix in ["的内容", "的记录", "的笔记", "的说明", "的介绍"] {
+                if let Some(core) = rest.strip_suffix(suffix) {
+                    let clean = core.trim();
+                    if !clean.is_empty() {
+                        return clean;
+                    }
+                }
+            }
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("what does my note say about ") {
+        let core = trimmed["what does my note say about ".len()..].trim();
+        if !core.is_empty() {
+            return core;
+        }
+    }
+    trimmed
+}
+
+fn has_cjk_chars(s: &str) -> bool {
+    s.chars().any(|ch| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+    })
+}
+
+fn has_meaningful_term_overlap(a: &str, b: &str) -> bool {
+    let ta: HashSet<String> = extract_primary_query_terms(a).into_iter().collect();
+    let tb: HashSet<String> = extract_primary_query_terms(b).into_iter().collect();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let shared = ta.intersection(&tb).count();
+    let denom = ta.len().min(tb.len()).max(1);
+    shared >= 2 && (shared as f32 / denom as f32) >= 0.15
+}
+
+/// Split a Markdown document into a compact parent `Doc` summary + `<= 400`-token H2/H3/paragraph sections.
+pub fn split_doc_into_sections(
+    slug: &str,
+    title: &str,
+    body: &str,
+) -> (String, Vec<(String, ClaimKind, String)>) {
+    let mut raw_h2: Vec<(String, String)> = Vec::new();
+    let mut cur_h2 = String::new();
+    let mut cur_buf = String::new();
+    let mut detected_h1 = String::new();
+
+    for line in body.lines() {
+        if let Some(h1) = line.strip_prefix("# ") {
+            if detected_h1.is_empty() {
+                detected_h1 = h1.trim().to_string();
+            }
+            continue;
+        }
+        if let Some(h2) = line.strip_prefix("## ") {
+            if !cur_buf.trim().is_empty() {
+                raw_h2.push((cur_h2.clone(), cur_buf.clone()));
+            }
+            cur_h2 = h2.trim().to_string();
+            cur_buf.clear();
+        } else {
+            cur_buf.push_str(line);
+            cur_buf.push('\n');
+        }
+    }
+    if !cur_buf.trim().is_empty() {
+        raw_h2.push((cur_h2, cur_buf));
+    }
+    if raw_h2.is_empty() && !body.trim().is_empty() {
+        raw_h2.push((String::new(), body.trim().to_string()));
+    }
+
+    let doc_title = if !title.trim().is_empty() {
+        title.trim()
+    } else if !detected_h1.is_empty() {
+        detected_h1.as_str()
+    } else {
+        slug
+    };
+
+    let mut toc_headings: Vec<String> = Vec::new();
+    let mut out_sections: Vec<(String, ClaimKind, String)> = Vec::new();
+
+    for (heading, sec_raw) in raw_h2 {
+        let clean = sec_raw
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && t != "---"
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if clean.chars().count() < 8 {
+            continue;
+        }
+        let disp_h = if heading.is_empty() {
+            "概述".to_string()
+        } else {
+            heading.clone()
+        };
+        if !toc_headings.contains(&disp_h) {
+            toc_headings.push(disp_h.clone());
+        }
+        let kind = infer_section_kind(&heading);
+        if estimate_tokens(&clean) <= DOC_SECTION_MAX_TOKENS {
+            let formatted = if heading.is_empty() {
+                format!("[{slug}] {clean}")
+            } else {
+                format!("[{slug} :: {heading}] {clean}")
+            };
+            out_sections.push((disp_h, kind, formatted));
+        } else {
+            let chunks = split_oversized_section(&clean, DOC_SECTION_MAX_TOKENS);
+            let total = chunks.len();
+            for (i, ch_text) in chunks.into_iter().enumerate() {
+                let label = if total > 1 {
+                    format!("{disp_h} §{}", i + 1)
+                } else {
+                    disp_h.clone()
+                };
+                let formatted = format!("[{slug} :: {label}] {ch_text}");
+                out_sections.push((label, kind, formatted));
+            }
+        }
+    }
+
+    let toc_joined = if toc_headings.is_empty() {
+        "全文".to_string()
+    } else {
+        toc_headings.join(" | ")
+    };
+    let mut summary = format!("[doc:{slug}] {doc_title} — 章节: {toc_joined}");
+    if summary.chars().count() > 480 {
+        summary = summary.chars().take(480).collect::<String>() + "...";
+    }
+    (summary, out_sections)
+}
+
+fn split_oversized_section(text: &str, max_tokens: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_tok = 0u32;
+    for line in text.lines() {
+        let line_tok = estimate_tokens(line).saturating_add(1);
+        let is_h3 = line.starts_with("### ");
+        if !cur.is_empty() && (is_h3 || cur_tok + line_tok > max_tokens) {
+            out.push(cur.trim().to_string());
+            cur.clear();
+            cur_tok = 0;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+        cur_tok += line_tok;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+pub fn infer_section_kind(heading: &str) -> ClaimKind {
+    let h = heading.to_uppercase();
+    if h.starts_with("RULE:") || h.contains("红线") || h.contains("纪律") {
+        ClaimKind::Rule
+    } else if h.starts_with("ANTI-PATTERN:")
+        || h.contains("PITFALL")
+        || h.contains("踩坑")
+        || h.contains("反模式")
+        || h.contains("防坑")
+    {
+        ClaimKind::Pitfall
+    } else if h.starts_with("WORKFLOW:") || h.contains("流程") || h.contains("闭环") {
+        ClaimKind::Workflow
+    } else if h.starts_with("DECISION:") || h.contains("架构") || h.contains("判据与决定") {
+        ClaimKind::Decision
+    } else {
+        ClaimKind::Fact
     }
 }
 
@@ -1567,9 +2133,7 @@ fn filter_claims(
                     return false;
                 }
             }
-            if scope_filter.is_some()
-                && !evaluate_scope_tier(&c.scope, scope_filter, strict_scope).is_match()
-            {
+            if !evaluate_scope_tier(&c.scope, scope_filter, strict_scope).is_match() {
                 return false;
             }
             if let Some(ref kinds) = req.kinds {

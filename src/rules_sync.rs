@@ -5,7 +5,7 @@
 
 use crate::core::{ClaimKind, RecallReq, Result, sha256_hex};
 use crate::engine::MemoryEngine;
-use crate::scope::detect_git_scope;
+use crate::scope::{is_private_scope, resolve_workspace_scope};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -27,30 +27,36 @@ pub fn render_rules_block(
     scope: Option<&str>,
     budget: u32,
 ) -> Result<(String, usize, String)> {
+    let safe_scope = scope.filter(|s| !is_private_scope(s));
     let resp = engine.recall(RecallReq {
         q: None,
-        scope: scope.map(String::from),
+        scope: safe_scope.map(String::from),
         kinds: Some(vec![ClaimKind::Rule, ClaimKind::Pitfall]),
         budget: Some(budget.clamp(120, 4000)),
         hop: Some(0),
         ..Default::default()
     })?;
 
-    let scope_label = scope.unwrap_or("global");
+    let public_hits: Vec<_> = resp
+        .h
+        .into_iter()
+        .filter(|h| !is_private_scope(&h.s))
+        .collect();
+    let scope_label = safe_scope.unwrap_or("global");
     let mut lines = Vec::new();
     lines.push(RULES_START_MARKER.to_string());
     lines.push(format!(
         "## Projected AI-Memory Rules (`scope={scope_label}`, `n={}`)",
-        resp.h.len()
+        public_hits.len()
     ));
     lines.push(
         "> Auto-projected from local `memory` kernel (`memory sync-rules`). Edit source claims via `memory add/set`; manual edits inside these markers will be overwritten."
             .to_string(),
     );
-    if resp.h.is_empty() {
+    if public_hits.is_empty() {
         lines.push("- (no active rules or pitfalls in this scope)".to_string());
     } else {
-        for h in &resp.h {
+        for h in &public_hits {
             let k = h.k.as_str().to_ascii_uppercase();
             let clean = h.c.split_whitespace().collect::<Vec<_>>().join(" ");
             lines.push(format!("- **[{k} `{}`]** ({}) {}", h.i, h.s, clean));
@@ -60,7 +66,7 @@ pub fn render_rules_block(
 
     let block = lines.join("\n");
     let digest = sha256_hex(block.as_bytes())[..8].to_string();
-    Ok((block, resp.h.len(), digest))
+    Ok((block, public_hits.len(), digest))
 }
 
 /// Upsert the marker-guarded rule block into a target file, preserving all outside text.
@@ -143,7 +149,7 @@ pub fn run_sync_rules(
 ) -> Result<serde_json::Value> {
     let resolved_scope = explicit_scope
         .map(String::from)
-        .or_else(|| detect_git_scope(repo_dir));
+        .or_else(|| resolve_workspace_scope(repo_dir, &engine.store.data_dir));
     let (block, count, digest) = render_rules_block(engine, resolved_scope.as_deref(), budget)?;
 
     let want_all = targets.is_empty() || targets.iter().any(|t| t.eq_ignore_ascii_case("all"));

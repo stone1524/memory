@@ -168,7 +168,11 @@ pub fn sync_push(store: &Store, sync_dir: &Path, passphrase: &str) -> Result<ser
             "SELECT id, kind, scope, claim, tags_csv, token_est, confidence,
                     valid_from, expires_at, invalidated_at, version, hit_count,
                     last_hit_at, created_at, updated_at
-             FROM claims WHERE updated_at > ?1 ORDER BY updated_at ASC",
+             FROM claims
+             WHERE updated_at > ?1
+               AND lower(scope) != 'private'
+               AND lower(scope) NOT LIKE 'private:%'
+             ORDER BY updated_at ASC",
         )?;
         stmt.query_map(params![last_ts], |r| {
             Ok(SyncClaim {
@@ -190,7 +194,17 @@ pub fn sync_push(store: &Store, sync_dir: &Path, passphrase: &str) -> Result<ser
             })
         })?
         .filter_map(|r| r.ok())
+        .filter(|c| !crate::scope::is_private_scope(&c.scope))
         .collect()
+    };
+
+    let private_ids: std::collections::HashSet<String> = {
+        let mut stmt = store.conn.prepare(
+            "SELECT id FROM claims WHERE lower(scope) = 'private' OR lower(scope) LIKE 'private:%'",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect()
     };
 
     let edges: Vec<SyncEdge> = {
@@ -206,6 +220,7 @@ pub fn sync_push(store: &Store, sync_dir: &Path, passphrase: &str) -> Result<ser
             })
         })?
         .filter_map(|r| r.ok())
+        .filter(|e| !private_ids.contains(&e.src_id) && !private_ids.contains(&e.dst_id))
         .collect()
     };
 

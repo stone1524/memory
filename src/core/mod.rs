@@ -78,6 +78,7 @@ pub enum ClaimKind {
     Pitfall,
     Workflow,
     Fact,
+    Doc,
 }
 
 impl ClaimKind {
@@ -88,6 +89,7 @@ impl ClaimKind {
             ClaimKind::Pitfall => 3,
             ClaimKind::Workflow => 4,
             ClaimKind::Fact => 5,
+            ClaimKind::Doc => 6,
         }
     }
 
@@ -97,6 +99,7 @@ impl ClaimKind {
             2 => ClaimKind::Decision,
             3 => ClaimKind::Pitfall,
             4 => ClaimKind::Workflow,
+            6 => ClaimKind::Doc,
             _ => ClaimKind::Fact,
         }
     }
@@ -108,12 +111,13 @@ impl ClaimKind {
             ClaimKind::Pitfall => "pitfall",
             ClaimKind::Workflow => "workflow",
             ClaimKind::Fact => "fact",
+            ClaimKind::Doc => "doc",
         }
     }
 
-    /// Rules and architectural decisions never decay out by age alone.
+    /// Rules, architectural decisions, and doc headers never decay out by age alone.
     pub fn immune_to_decay(self) -> bool {
-        matches!(self, ClaimKind::Rule | ClaimKind::Decision)
+        matches!(self, ClaimKind::Rule | ClaimKind::Decision | ClaimKind::Doc)
     }
 
     /// Priority weight multiplier during hybrid retrieval fusion.
@@ -124,6 +128,7 @@ impl ClaimKind {
             ClaimKind::Pitfall => 1.10,
             ClaimKind::Workflow => 1.05,
             ClaimKind::Fact => 1.0,
+            ClaimKind::Doc => 1.05,
         }
     }
 }
@@ -136,6 +141,7 @@ pub enum EdgeRel {
     DependsOn,
     RelatesTo,
     DerivedFrom,
+    HasSection,
 }
 
 impl EdgeRel {
@@ -146,6 +152,7 @@ impl EdgeRel {
             EdgeRel::DependsOn => 3,
             EdgeRel::RelatesTo => 4,
             EdgeRel::DerivedFrom => 5,
+            EdgeRel::HasSection => 6,
         }
     }
 
@@ -155,6 +162,7 @@ impl EdgeRel {
             2 => EdgeRel::Contradicts,
             3 => EdgeRel::DependsOn,
             4 => EdgeRel::RelatesTo,
+            6 => EdgeRel::HasSection,
             _ => EdgeRel::DerivedFrom,
         }
     }
@@ -166,6 +174,7 @@ impl EdgeRel {
             EdgeRel::DependsOn => "dep",
             EdgeRel::RelatesTo => "rel",
             EdgeRel::DerivedFrom => "drv",
+            EdgeRel::HasSection => "sec",
         }
     }
 
@@ -176,6 +185,7 @@ impl EdgeRel {
             EdgeRel::DependsOn => "depends_on",
             EdgeRel::RelatesTo => "relates_to",
             EdgeRel::DerivedFrom => "derived_from",
+            EdgeRel::HasSection => "has_section",
         }
     }
 }
@@ -363,6 +373,10 @@ pub struct RecallHit {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     #[schemars(skip)]
     pub ex: Option<RecallExplain>,
+    /// Parent doc outline when this hit is a section under a `doc` claim.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[schemars(skip)]
+    pub toc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -447,6 +461,19 @@ pub enum CommitOp {
         scope: Option<String>,
         #[serde(default)]
         source: Option<String>,
+    },
+    /// Upsert multi-section doc (H2/>400-tok sections under hash-locked parent).
+    Doc {
+        slug: String,
+        s: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        expected_v: Option<String>,
+        #[serde(default)]
+        sup: Vec<String>,
     },
 }
 

@@ -2,7 +2,8 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use memory::backup::{
-    create_encrypted_backup, export_memory, import_obsidian_vault, restore_encrypted_backup,
+    create_encrypted_backup, export_memory, import_obsidian_vault, import_private_dir,
+    restore_encrypted_backup,
 };
 use memory::config::{config_path, load_config, redacted_config_json, save_config, set_config_key};
 use memory::core::{
@@ -16,14 +17,14 @@ use memory::ipc::{
     spawn_daemon_detached, try_drain, try_ping, try_reload,
 };
 use memory::northbound::connector::{
-    ConnectMode, HooksMode, connect_clients_with_options, inspect_installed_hooks,
+    ConnectMode, HooksMode, connect_clients_full, inspect_client_drift, inspect_installed_hooks,
     is_binary_in_path, load_connect_state,
 };
 use memory::northbound::hooks::handle_hook_event;
 use memory::northbound::http::load_or_create_http_token;
 use memory::northbound::mcp::run_mcp_stdio;
 use memory::rules_sync::run_sync_rules;
-use memory::scope::{detect_git_scope, load_active_data_dir_pointer};
+use memory::scope::{detect_git_scope, load_active_data_dir_pointer, resolve_workspace_scope};
 use memory::search::{build_embedder, simd_backend_name};
 use memory::southbound::{
     LlmConfig, run_adjudicate_conflicts, run_compact_claims, run_distill_batch,
@@ -70,7 +71,7 @@ struct Cli {
     )]
     no_semantic: bool,
 
-    /// Local ONNX embedding model name (default: multilingual-e5-small)
+    /// Local ONNX embedding model name (default: bge-small-zh-v1.5)
     #[arg(long, global = true, env = "MEMORY_MODEL")]
     model: Option<String>,
 
@@ -324,7 +325,7 @@ enum Commands {
 
     /// Register memory across AI clients (`--mode auto|mcp|cli|hybrid`, `--hooks auto|on|off`)
     Connect {
-        #[arg(long, default_value = "all")]
+        #[arg(long, default_value = "all", value_delimiter = ',')]
         target: Vec<String>,
         /// Integration mode: `auto` (per-client optimal), `mcp` (default), `cli` (0 MCP schema tokens), or `hybrid`
         #[arg(long, default_value = "mcp")]
@@ -332,6 +333,9 @@ enum Commands {
         /// Lifecycle hooks provisioning: `auto` (default), `on`, or `off`
         #[arg(long, default_value = "auto")]
         hooks: String,
+        /// Also unregister legacy `obsidian-second-brain` MCP entries cleanly
+        #[arg(long, default_value_t = false)]
+        retire_secondbrain: bool,
         #[arg(long, default_value_t = false)]
         refresh_installed: bool,
         #[arg(long, default_value_t = false)]
@@ -437,6 +441,13 @@ enum Commands {
     /// Cleanly migrate active notes from a legacy Obsidian vault (hard-skips 95_Private & 98_Archive)
     ImportVault { vault: PathBuf },
 
+    /// Import private Markdown notes offline into a sealed `private:*` scope (never exported/synced/sent to LLM)
+    ImportPrivate {
+        dir: PathBuf,
+        #[arg(long, default_value = "private:vault")]
+        scope: String,
+    },
+
     /// Check or apply signed GitHub Release self-upgrade (fail-closed SHA-256 + Windows-safe replace)
     Upgrade {
         #[arg(long, default_value_t = false)]
@@ -457,7 +468,12 @@ fn default_data_dir() -> PathBuf {
 
 fn open_engine(data_dir: &Path, semantic: bool, model: Option<&str>) -> Result<MemoryEngine> {
     let store = Store::open(data_dir)?;
-    let embedder = build_embedder(semantic, model, data_dir.join("models"));
+    let cfg_model = load_config(data_dir).daemon.model;
+    let effective_model = model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        let m = cfg_model.trim();
+        if m.is_empty() { None } else { Some(m) }
+    });
+    let embedder = build_embedder(semantic, effective_model, data_dir.join("models"));
     MemoryEngine::open(store, embedder)
 }
 
@@ -468,8 +484,9 @@ fn parse_kind(s: &str) -> Result<ClaimKind> {
         "pitfall" => Ok(ClaimKind::Pitfall),
         "workflow" => Ok(ClaimKind::Workflow),
         "fact" => Ok(ClaimKind::Fact),
+        "doc" => Ok(ClaimKind::Doc),
         other => Err(MemoryError::InvalidArgs(format!(
-            "invalid kind '{other}': expected rule | decision | pitfall | workflow | fact"
+            "invalid kind '{other}': expected rule | decision | pitfall | workflow | fact | doc"
         ))),
     }
 }
@@ -905,7 +922,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 Some(s) if !s.trim().is_empty() => s,
                 _ if !no_auto_scope => std::env::current_dir()
                     .ok()
-                    .and_then(|d| detect_git_scope(&d))
+                    .and_then(|d| resolve_workspace_scope(&d, &data_dir))
                     .unwrap_or_else(|| "global".into()),
                 _ => "global".into(),
             };
@@ -1224,11 +1241,19 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             .ok();
             let http_ok = check_http_health(cli.http_port).await;
             let connect_state = load_connect_state(&data_dir);
-            let git_scope = std::env::current_dir()
-                .ok()
-                .and_then(|d| detect_git_scope(&d));
+            let cwd_opt = std::env::current_dir().ok();
+            let git_scope = cwd_opt.as_deref().and_then(detect_git_scope);
+            let workspace_scope = cwd_opt
+                .as_deref()
+                .and_then(|d| resolve_workspace_scope(d, &data_dir));
             let hooks_installed = inspect_installed_hooks();
-            let auto_distill_llm = LlmConfig::from_env_or_config(&data_dir).is_some();
+            let client_drift = inspect_client_drift(&data_dir);
+            let llm_cfg_opt = LlmConfig::from_env_or_config(&data_dir);
+            let auto_distill_llm = llm_cfg_opt.is_some();
+            let (llm_reachable, llm_probe_error) = match llm_cfg_opt {
+                Some(ref cfg) => cfg.probe_live().await,
+                None => (false, None),
+            };
             let cfg_path = config_path(&data_dir);
 
             let active = status_data
@@ -1260,12 +1285,16 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 "in_path": in_path,
                 "data_dir": normalize_data_dir_key(&data_dir),
                 "git_auto_scope": git_scope,
+                "workspace_auto_scope": workspace_scope,
                 "daemon_was_warm": ipc_ping.is_some(),
                 "http_health_ok": http_ok,
                 "vector_coverage_ok": vector_coverage_ok,
                 "auto_distill_llm_configured": auto_distill_llm,
+                "auto_distill_llm_reachable": llm_reachable,
+                "auto_distill_llm_error": llm_probe_error,
                 "active_conflicts": active_conflicts,
                 "hooks_installed": hooks_installed,
+                "client_drift": client_drift,
                 "status": status_data.map(|v| v["data"].clone()),
                 "audit": audit_data.map(|v| v["data"].clone()),
                 "connect_state": connect_state,
@@ -1277,19 +1306,21 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             target,
             mode,
             hooks,
+            retire_secondbrain,
             refresh_installed,
             dry_run,
         } => {
             let parsed_mode = ConnectMode::from_str(&mode)?;
             let parsed_hooks = HooksMode::from_str(&hooks)?;
             let exe = std::env::current_exe()?;
-            let res = connect_clients_with_options(
+            let res = connect_clients_full(
                 &target,
                 &exe,
                 &data_dir,
                 cli.http_port,
                 parsed_mode,
                 parsed_hooks,
+                retire_secondbrain,
                 refresh_installed,
                 dry_run,
             )?;
@@ -1391,9 +1422,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                         if let Ok(v) = std::env::var("MEMORY_LLM_BASE_URL") {
                             cfg.llm.base_url = v;
                         }
-                        if let Ok(v) = std::env::var("MEMORY_LLM_API_KEY")
-                            .or_else(|_| std::env::var("OPENAI_API_KEY"))
-                        {
+                        if let Ok(v) = std::env::var("MEMORY_LLM_API_KEY") {
                             cfg.llm.api_key = v;
                         }
                         if let Ok(v) = std::env::var("MEMORY_LLM_MODEL") {
@@ -1579,6 +1608,16 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
         Commands::ImportVault { vault } => {
             let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
             let mut rep = import_obsidian_vault(&mut engine, &vault)?;
+            let reloaded = try_reload(&data_dir).await;
+            if let Some(obj) = rep.as_object_mut() {
+                obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
+            }
+            print_output(&rep, cli.format);
+            Ok(())
+        }
+        Commands::ImportPrivate { dir, scope } => {
+            let mut engine = open_engine(&data_dir, semantic, cli.model.as_deref())?;
+            let mut rep = import_private_dir(&mut engine, &dir, &scope)?;
             let reloaded = try_reload(&data_dir).await;
             if let Some(obj) = rep.as_object_mut() {
                 obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));

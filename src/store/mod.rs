@@ -133,6 +133,19 @@ fn is_query_stopword(tok: &str) -> bool {
             | "呢"
             | "吧"
             | "啊"
+            | "什么"
+            | "怎么"
+            | "如何"
+            | "哪里"
+            | "哪些"
+            | "为什么"
+            | "关于"
+            | "内容"
+            | "笔记"
+            | "那篇"
+            | "讲"
+            | "有"
+            | "我"
             | "the"
             | "and"
             | "for"
@@ -143,7 +156,72 @@ fn is_query_stopword(tok: &str) -> bool {
             | "into"
             | "are"
             | "was"
+            | "what"
+            | "does"
+            | "about"
+            | "note"
+            | "say"
     )
+}
+
+/// Extract deduplicated non-stopword primary query terms (for term-coverage gating & conflict overlap).
+pub fn extract_primary_query_terms(query: &str) -> Vec<String> {
+    let normalized: String = query.nfkc().collect();
+    let mut raw_terms: Vec<String> = Vec::with_capacity(16);
+    let mut cjk_buf = String::new();
+    let mut ascii_buf = String::new();
+
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        for w in jieba().cut(buf, false) {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() && !is_query_stopword(trimmed) && trimmed.chars().count() >= 2 {
+                out.push(trimmed.to_string());
+            }
+        }
+        buf.clear();
+    };
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let low = buf.to_lowercase();
+        if !is_query_stopword(&low) && low.len() >= 2 {
+            out.push(low.clone());
+        }
+        if low.contains(['_', '-', '.', '/', ':']) {
+            for part in low.split(|c: char| !c.is_alphanumeric()) {
+                if part.len() >= 2 && !is_query_stopword(part) {
+                    out.push(part.to_string());
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in normalized.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut raw_terms);
+            cjk_buf.push(ch);
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':') {
+            flush_cjk(&mut cjk_buf, &mut raw_terms);
+            ascii_buf.push(ch);
+        } else {
+            flush_cjk(&mut cjk_buf, &mut raw_terms);
+            flush_ascii(&mut ascii_buf, &mut raw_terms);
+        }
+    }
+    flush_cjk(&mut cjk_buf, &mut raw_terms);
+    flush_ascii(&mut ascii_buf, &mut raw_terms);
+
+    let mut seen = HashSet::new();
+    raw_terms
+        .into_iter()
+        .filter(|t| seen.insert(t.clone()))
+        .take(20)
+        .collect()
 }
 
 /// Split a user query into:
@@ -538,7 +616,10 @@ impl Store {
     pub fn load_scope_counts(&self, now: i64) -> Result<BTreeMap<String, usize>> {
         let mut stmt = self.conn.prepare(
             "SELECT scope, COUNT(*) FROM claims
-             WHERE invalidated_at IS NULL AND (expires_at IS NULL OR expires_at > ?1)
+             WHERE invalidated_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?1)
+               AND lower(scope) != 'private'
+               AND lower(scope) NOT LIKE 'private:%'
              GROUP BY scope ORDER BY scope ASC",
         )?;
         let mut map = BTreeMap::new();
@@ -731,6 +812,52 @@ impl Store {
         Ok(out)
     }
 
+    pub fn load_doc_parents_for_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, (String, String)>> {
+        let mut out = BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT e.dst_id, p.id, p.claim
+             FROM edges e
+             JOIN claims p ON p.id = e.src_id
+             WHERE e.rel = 6 AND p.invalidated_at IS NULL AND e.dst_id IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (child_id, doc_id, doc_claim) = row?;
+            out.insert(child_id, (doc_id, doc_claim));
+        }
+        Ok(out)
+    }
+
+    pub fn has_shared_doc_parent(&self, a_id: &str, b_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT 1 FROM edges
+                WHERE rel = 6 AND ((src_id = ?1 AND dst_id = ?2) OR (src_id = ?2 AND dst_id = ?1))
+                UNION ALL
+                SELECT 1 FROM edges e1
+                JOIN edges e2 ON e1.src_id = e2.src_id
+                WHERE e1.rel = 6 AND e2.rel = 6 AND e1.dst_id = ?1 AND e2.dst_id = ?2
+             )",
+            params![a_id, b_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn superseded_ids(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT e.dst_id
@@ -791,21 +918,81 @@ impl Store {
         let thirty_days_ago = now - 30 * 86_400;
 
         let tx = self.conn.transaction()?;
+        let mut archive_entries: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, version FROM claims
+                 WHERE invalidated_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
+            )?;
+            for row in stmt.query_map(params![now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (id, v) = row?;
+                archive_entries.push(serde_json::json!({
+                    "id": id,
+                    "v": v,
+                    "reason": "ttl_expired"
+                }));
+            }
+        }
         let expired_marked = tx.execute(
             "UPDATE claims SET invalidated_at = ?1, updated_at = ?1
              WHERE invalidated_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
             params![now],
         )?;
 
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, version FROM claims
+                 WHERE invalidated_at IS NULL
+                   AND kind NOT IN (?1, ?2)
+                   AND hit_count = 0
+                   AND updated_at < ?3
+                   AND id NOT IN (SELECT dst_id FROM edges)",
+            )?;
+            for row in stmt.query_map(
+                params![
+                    ClaimKind::Rule.to_i64(),
+                    ClaimKind::Doc.to_i64(),
+                    ninety_days_ago
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )? {
+                let (id, v) = row?;
+                archive_entries.push(serde_json::json!({
+                    "id": id,
+                    "v": v,
+                    "reason": "90d_zero_hit"
+                }));
+            }
+        }
         let decayed_archived = tx.execute(
             "UPDATE claims SET invalidated_at = ?1, updated_at = ?1
              WHERE invalidated_at IS NULL
-               AND kind = ?2
+               AND kind NOT IN (?2, ?3)
                AND hit_count = 0
-               AND updated_at < ?3
+               AND updated_at < ?4
                AND id NOT IN (SELECT dst_id FROM edges)",
-            params![now, ClaimKind::Fact.to_i64(), ninety_days_ago],
+            params![
+                now,
+                ClaimKind::Rule.to_i64(),
+                ClaimKind::Doc.to_i64(),
+                ninety_days_ago
+            ],
         )?;
+
+        if !archive_entries.is_empty() {
+            let batch_id = crate::core::gen_batch_id();
+            tx.execute(
+                "INSERT INTO archive_batches(batch_id, state, manifest_json, created_at)
+                 VALUES(?1, 'complete', ?2, ?3)",
+                params![
+                    batch_id,
+                    serde_json::to_string(&archive_entries).unwrap_or_else(|_| "[]".into()),
+                    now
+                ],
+            )?;
+        }
 
         // Collect >30d invalidated claims for cold partition eviction
         let mut cold_candidates = Vec::new();

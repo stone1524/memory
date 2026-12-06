@@ -4,7 +4,7 @@
 
 **Human notes are written in prose and folders. AI memory shouldn't be.**
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/memory)
+[![Version](https://img.shields.io/badge/version-v0.5.0-blue.svg)](https://github.com/stone1524/memory)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-4_Deep_Primitives-00A86B.svg)](https://modelcontextprotocol.io/)
 [![Platforms](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-lightgrey.svg)](https://github.com/stone1524/memory/releases)
@@ -120,7 +120,28 @@ memory doctor --format pretty
 memory ops conflicts
 ```
 
-### ✨ Highlights in `v0.4.0` — Complete Edition
+### ✨ Highlights in `v0.5.0` — Unified Long-Doc & Calibrated Precision Edition
+- **Native Multi-Section Document Graph (`ClaimKind::Doc` + `EdgeRel::HasSection`)**: Ingest structured Markdown reports directly via `mem_commit` (`op: "doc"`) with automatic H2 / `>400`-token section splitting, doc-level hash locking (`expected_v`), and 1-hop sibling `toc` outline returned alongside section hits in `mem_recall` — preserving the exact 4-tool MCP schema (`< 8,000B`).
+- **Default `bge-small-zh-v1.5` (512d) + Pairwise Cosine Z-Score `PoolCalibration`**: Replaces hardcoded thresholds with automatic corpus-distribution z-score calibration (`sem_floor`, `sem_floor_cross`, `warn_floor`), adds an absolute relevance cutoff so unanswerable queries return empty instead of noise, and caps `hit_boost <= 1.05`.
+- **Sealed `private:*` Scope Isolation & `memory import-private`**: Hard-excludes `private:*` claims across all 8 automatic channels (`recall` unless `strict_scope=true` with explicit `private:*`, `boot`, `SessionStart`, `sync-rules`, LLM distill/compact/adjudicate, conflict scan, Markdown export, and E2EE sync); users run `memory import-private` directly on local terminals.
+- **Autonomous Lifecycle TTL & One-Way Read-Only Markdown Mirror**: Adds `valid_days` → `expires_at` decay for stage `fact`/`decision` (`rule`/`pitfall` permanent), 90-day zero-hit soft-archiving into reversible `archive_batches`, and incremental read-only Markdown export (`export_dir` + `weekly-digest.md` + daily Git snapshot).
+- **10-Client Universal `memory connect` & Drift Check**: Covers Tier-1 (`antigravity`, `claude`, `codex`, `cursor`) + Tier-2 (`zcode`, `gemini-cli`, `vscode`, `windsurf`, `cline`, `opencode`), adds `--retire-secondbrain` to cleanly unregister legacy `obsidian-second-brain`, and reports per-client `client_drift` inside `memory doctor`.
+- **Workspace-Mapped `SessionStart` (120 / 160 Token Budget)**: Splits the 280-token injection budget into `L0 <= 120` (`focus` + `rules` only; `persona` recalled on demand) + Top-3 project claims `<= 160` using `[scopes]` workspace path mapping when Git auto-scope is absent.
+
+### 📊 Real-World Convergence Benchmark (`v0.4.0 → v0.5.0`, P0 → P5 Gate)
+
+Measured on a 30-query Chinese golden evaluation set (`24` positive + `6` unanswerable negative, `115` active vectors on local `bge-small-zh-v1.5` 512d + `AVX2+F16C+FMA`):
+
+| Metric | `v0.4.0` Baseline (P0) | `v0.5.0` Converged (P5) | Gate |
+|---|---|---|---|
+| **Recall@1 / Recall@3 / Recall@5** | — | **`100%` (`1.00`) · MRR `1.00`** | `>= 90%` |
+| **Irrelevant Top-3 Rate** | — | **`6.25%`** | `<= 15%` |
+| **Unanswerable Empty-Return Accuracy** | `0%` (~1,092 wasted tok/query) | **`83.3%`** | `>= 80%` |
+| **Active False Conflicts** | `40` (hardcoded `0.90` floor) | **`2`** (z-score + scope + lexical gate) | `<= 2` |
+| **Warm Hybrid Recall Latency** | — | **`p50 = 2.80 ms` · `p95 = 5.58 ms`** | `<= 10 ms` |
+| **SessionStart Injection Budget** | L0-only (saturated 280 tok) | **`<= 280` tok** (`L0 <= 120` + Top-3 project `<= 160`) | `<= 280` tok + `>=1` proj |
+
+### ✨ Previous Highlights (`v0.4.0` — Complete Edition)
 - **Hardware `AVX2 + F16C + FMA` SIMD Vector Pool & Weighted Hybrid RAG**: Runtime-dispatched x86_64 SIMD dot product + two-tier FTS5 (`jieba`/code-identifier primary channel + discounted CJK bigram fallback) + calibrated cosine fusion + `memory recall --explain` per-hit score breakdown + `memory eval` golden regression gate (`Recall@5 = 1.0`, `p50 = 0.26ms`, `p95 = 0.36ms`).
 - **Federated Cold-Tier Search (`--hist`)**: Read-only federation across `cold/archive-*.db` when `hist = true` (both free-text and direct ID lookups return `cold: true`), with **0ms** overhead on the hot path.
 - **Zero-Dependency Embedded Local Web Console (`memory ui` / `GET /ui`)**: Self-contained dark-mode UI (~15 KB, 0 CDN, Bearer-authenticated on `127.0.0.1`) with `--explain` search, 1-click conflict adjudication (with Human Rule Protection), SVG Claim Graph, L0 slot editor, and L2 episode queue inspector.
@@ -146,7 +167,7 @@ Once connected, you don't need to memorize CLI flags — just talk to your AI ag
 - **Update or supersede outdated knowledge** (keeps full bi-temporal history, zero physical delete):
   - *"Update memory: our local service port is now 8080, superseding the old rule."*
 - **Cross-lingual hybrid search**:
-  - Ask in English to recall Chinese notes (or vice versa) powered by local `multilingual-e5-small` ONNX + FTS5 RRF.
+  - Ask in English to recall Chinese notes (or vice versa) powered by local `bge-small-zh-v1.5` ONNX + FTS5 RRF.
 
 ### 2. First-Class CLI Cheatsheet
 
@@ -254,7 +275,7 @@ Settings can be persisted in `<data_dir>/config.toml` (`memory config init --fro
 | Variable | Config Key | Default | Purpose |
 |---|---|---|---|
 | `MEMORY_DATA_DIR` | — | OS local data dir | Directory for `brain.db`, `cold/`, `models/`, `snapshots/`, `config.toml` |
-| `MEMORY_MODEL` | — | `multilingual-e5-small` | Local ONNX embedding model (auto-downloaded once on first use) |
+| `MEMORY_MODEL` | `daemon.model` | `bge-small-zh-v1.5` | Local ONNX embedding model (auto-downloaded once on first use) |
 | `MEMORY_NO_SEMANTIC` | — | `false` | Set `true` (or `--no-semantic`) for pure FTS5 BM25 zero-model mode |
 | `MEMORY_HTTP_PORT` | — | `47321` | Loopback HTTP / `/ui` / Streamable MCP port |
 | `MEMORY_AUTO_DISTILL` | `daemon.auto_distill` | `true` | Enable off-lock idle auto-distillation (`>=45s`) in warm daemon |
@@ -263,7 +284,7 @@ Settings can be persisted in `<data_dir>/config.toml` (`memory config init --fro
 | `MEMORY_LLM_PROVIDER` / `BASE_URL` / `API_KEY` / `MODEL` | `llm.*` | `openai` | Off-hot-path `distill`, `compact`, `adjudicate` & daemon auto-distill |
 
 **Supported local ONNX models (`--model` / `MEMORY_MODEL`)**:
-`multilingual-e5-small` *(default, 384d)* · `multilingual-e5-base` *(768d)* · `multilingual-e5-large` *(1024d)* · `bge-small-zh-v1.5` *(512d)* · `bge-large-zh-v1.5` *(1024d)* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *(384d)* · `jina-embeddings-v2-base-code` *(768d)*.
+`bge-small-zh-v1.5` *(default in v0.5+, 512d)* · `bge-large-zh-v1.5` *(1024d)* · `multilingual-e5-small` *(384d)* · `multilingual-e5-base` *(768d)* · `multilingual-e5-large` *(1024d)* · `all-minilm-l6-v2` / `all-minilm-l6-v2-q` *(384d)* · `jina-embeddings-v2-base-code` *(768d)*.
 
 ---
 

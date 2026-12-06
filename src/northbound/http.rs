@@ -155,6 +155,8 @@ async fn rest_graph(
         let mut stmt = match guard.store.conn.prepare(
             "SELECT id, kind, scope, claim FROM claims
              WHERE invalidated_at IS NULL
+               AND lower(scope) != 'private'
+               AND lower(scope) NOT LIKE 'private:%'
              ORDER BY updated_at DESC LIMIT 80",
         ) {
             Ok(s) => s,
@@ -179,6 +181,10 @@ async fn rest_graph(
         rows.map(|it| it.filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
     };
+    let visible_ids: std::collections::HashSet<String> = nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
     let edges: Vec<Value> = {
         let mut stmt = match guard
             .store
@@ -203,8 +209,16 @@ async fn rest_graph(
                 }))
             })
             .ok();
-        rows.map(|it| it.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
+        rows.map(|it| {
+            it.filter_map(|r| r.ok())
+                .filter(|e| {
+                    let s = e.get("src").and_then(|v| v.as_str()).unwrap_or("");
+                    let d = e.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+                    visible_ids.contains(s) && visible_ids.contains(d)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     };
     Ok(Json(json!({ "nodes": nodes, "edges": edges })))
 }

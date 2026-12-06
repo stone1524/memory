@@ -27,7 +27,7 @@ pub fn mcp_tools_list() -> Value {
             },
             {
                 "name": "mem_commit",
-                "description": "Single-transaction atomic batch writes: add (auto-dedups >=0.985, warns 0.86..0.985), set/inval (mandatory 8-hex version lock `v`), restore (hot or cold archive), l0_set, or episode. Physical delete does not exist.",
+                "description": "Single-transaction atomic batch writes: add (auto-dedups >=0.985), doc (H2/>400-tok section upsert with expected_v hash lock), set/inval (8-hex `v` lock), restore, l0_set, or episode. No physical delete.",
                 "inputSchema": serde_json::to_value(schema_for!(CommitReq)).unwrap_or_default()
             },
             {

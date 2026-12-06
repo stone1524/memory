@@ -48,11 +48,62 @@ pub fn parse_scope_filter(raw: Option<&str>, explicit_strict: bool) -> (Option<S
     }
 }
 
+/// Return true if a scope belongs to the sealed local-only `private` namespace (`private` or `private:*`).
+pub fn is_private_scope(scope: &str) -> bool {
+    let s = scope.trim();
+    s.eq_ignore_ascii_case("private") || (s.len() >= 8 && s[..8].eq_ignore_ascii_case("private:"))
+}
+
+/// Normalize a workspace path key for `[scopes]` prefix matching across OS path separators.
+pub fn normalize_scope_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        #[cfg(windows)]
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 /// Evaluate how a stored claim's `actual` scope matches an active `filter`.
+/// Sealed `private:*` scopes NEVER match unless `strict == true` AND `filter` explicitly targets `private*`.
 /// When `strict == false` and `filter` targets a project (`proj:*`), `global` claims
 /// are automatically included as `ScopeTier::GlobalFallback` so universal rules/pitfalls
 /// are never blinded by project-scoped recall.
 pub fn evaluate_scope_tier(actual: &str, filter: Option<&str>, strict: bool) -> ScopeTier {
+    if is_private_scope(actual) {
+        if !strict {
+            return ScopeTier::NoMatch;
+        }
+        let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
+            return ScopeTier::NoMatch;
+        };
+        if !is_private_scope(f) {
+            return ScopeTier::NoMatch;
+        }
+        let a_low = actual.trim().to_ascii_lowercase();
+        let f_low = f.to_ascii_lowercase();
+        let primary = if f_low.ends_with(':') || f_low.ends_with('/') {
+            a_low.starts_with(&f_low)
+        } else {
+            a_low == f_low || a_low.starts_with(&format!("{f_low}:"))
+        };
+        return if primary {
+            ScopeTier::Primary
+        } else {
+            ScopeTier::NoMatch
+        };
+    }
+
     let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty() && *s != "*") else {
         return ScopeTier::Unfiltered;
     };
@@ -68,6 +119,40 @@ pub fn evaluate_scope_tier(actual: &str, filter: Option<&str>, strict: bool) -> 
         return ScopeTier::GlobalFallback;
     }
     ScopeTier::NoMatch
+}
+
+/// Resolve workspace scope with precedence:
+/// 1) `.memory-scope` ancestor override / Git repository remote or folder (`detect_git_scope`)
+/// 2) Longest path-prefix match in `<data_dir>/config.toml` `[scopes]` table.
+pub fn resolve_workspace_scope(dir: &Path, data_dir: &Path) -> Option<String> {
+    if let Some(git_sc) = detect_git_scope(dir) {
+        return Some(git_sc);
+    }
+    let cfg = crate::config::load_config(data_dir);
+    if cfg.scopes.is_empty() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let norm_dir = normalize_scope_path_key(&resolved.to_string_lossy());
+    let mut best: Option<(usize, String)> = None;
+    for (prefix, scope_val) in &cfg.scopes {
+        let norm_pref = normalize_scope_path_key(prefix);
+        if norm_pref.is_empty() || scope_val.trim().is_empty() {
+            continue;
+        }
+        let matches = norm_dir == norm_pref
+            || norm_dir
+                .strip_prefix(&norm_pref)
+                .map(|rest| rest.starts_with('/'))
+                .unwrap_or(false);
+        if matches {
+            let len = norm_pref.len();
+            if best.as_ref().map(|(b, _)| len > *b).unwrap_or(true) {
+                best = Some((len, scope_val.trim().to_string()));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 /// Resolve canonical `proj:<slug>` scope from `dir` without spawning any `git` subprocess (`<0.1ms`).

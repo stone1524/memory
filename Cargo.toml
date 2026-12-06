@@ -1,6 +1,6 @@
 [package]
 name = "memory"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["stone1524"]
@@ -22,6 +22,7 @@ harness = false
 [features]
 default = ["semantic"]
 semantic = ["dep:fastembed"]
+semantic-dynamic = ["semantic", "dep:ort"]
 
 [dependencies]
 # CLI & Serialization
@@ -45,6 +46,7 @@ half = "2.4"
 
 # Local ONNX Semantic Embeddings (optional feature enabled by default)
 fastembed = { version = "4", optional = true }
+ort = { version = "=2.0.0-rc.9", default-features = false, features = ["load-dynamic"], optional = true }
 
 # Security, Hashing, Compression, E2E Encrypted Snapshots & Self-Update Verification
 sha2 = "0.10"

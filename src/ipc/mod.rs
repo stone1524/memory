@@ -6,9 +6,9 @@ use crate::core::{
     BUILD_ID, BootReq, BootResp, CommitOp, CommitReq, MemoryError, OpsReq, RecallReq, Result,
     now_unix, sha256_hex,
 };
-use crate::engine::MemoryEngine;
+use crate::engine::{MemoryEngine, strip_query_wrapper};
 use crate::northbound::http;
-use crate::scope::detect_git_scope;
+use crate::scope::{detect_git_scope, resolve_workspace_scope};
 use crate::search::Embedder;
 use crate::southbound::{LlmConfig, run_distill_batch_off_lock};
 #[cfg(not(windows))]
@@ -136,7 +136,8 @@ pub fn dispatch_in_process_with_cwd(
     agent: &str,
     cwd: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let auto_scope = cwd.and_then(|c| detect_git_scope(Path::new(c)));
+    let auto_scope =
+        cwd.and_then(|c| resolve_workspace_scope(Path::new(c), &engine.store.data_dir));
     match method {
         "mem_boot" => {
             let mut req: BootReq = serde_json::from_value(params)
@@ -206,7 +207,16 @@ pub async fn dispatch_daemon_async(
     agent: &str,
     cwd: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let auto_scope = cwd.and_then(|c| detect_git_scope(Path::new(c)));
+    let auto_scope = match cwd {
+        Some(c) => match detect_git_scope(Path::new(c)) {
+            Some(sc) => Some(sc),
+            None => {
+                let ddir = engine.lock().await.store.data_dir.clone();
+                resolve_workspace_scope(Path::new(c), &ddir)
+            }
+        },
+        None => None,
+    };
 
     match method {
         "mem_boot" => {
@@ -252,7 +262,7 @@ pub async fn dispatch_daemon_async(
                 && req.ids.as_ref().map(|v| v.is_empty()).unwrap_or(true)
             {
                 if let Some(qtext) = req.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let q_owned = qtext.to_string();
+                    let q_owned = strip_query_wrapper(qtext).to_string();
                     let emb = embedder.clone();
                     tokio::task::spawn_blocking(move || emb.encode_query(&q_owned))
                         .await
@@ -334,6 +344,8 @@ pub async fn dispatch_daemon_async(
                         crate::core::ClaimKind::Rule,
                         crate::core::ClaimKind::Pitfall,
                         crate::core::ClaimKind::Decision,
+                        crate::core::ClaimKind::Workflow,
+                        crate::core::ClaimKind::Fact,
                     ]),
                     budget: Some(budget),
                     hop: Some(0),
@@ -485,7 +497,12 @@ pub fn spawn_daemon_detached(
     if !semantic {
         args.push("--no-semantic".to_string());
     }
-    if let Some(m) = model {
+    let cfg_model = crate::config::load_config(data_dir).daemon.model;
+    let effective_model = model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        let m = cfg_model.trim();
+        if m.is_empty() { None } else { Some(m) }
+    });
+    if let Some(m) = effective_model {
         args.push("--model".to_string());
         args.push(m.to_string());
     }
@@ -693,6 +710,7 @@ pub async fn run_daemon(
     std::thread::Builder::new()
         .name("memory-prewarm".into())
         .spawn(move || {
+            let _ = crate::store::tokenize_for_fts("warmup");
             let _ = prewarm_emb.prewarm();
         })
         .ok();

@@ -6,6 +6,7 @@
 
 use crate::core::{MemoryError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub struct MemoryConfig {
     pub sync: SyncFileConfig,
     #[serde(default)]
     pub backup: BackupFileConfig,
+    #[serde(default)]
+    pub scopes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub struct DaemonFileConfig {
     pub auto_distill: bool,
     #[serde(default)]
     pub idle_sleep_secs: u64,
+    #[serde(default)]
+    pub model: String,
 }
 
 impl Default for DaemonFileConfig {
@@ -45,6 +50,7 @@ impl Default for DaemonFileConfig {
         Self {
             auto_distill: true,
             idle_sleep_secs: 0,
+            model: String::new(),
         }
     }
 }
@@ -61,6 +67,8 @@ pub struct SyncFileConfig {
 pub struct BackupFileConfig {
     #[serde(default)]
     pub dir: String,
+    #[serde(default)]
+    pub export_dir: String,
 }
 
 fn default_true() -> bool {
@@ -122,6 +130,7 @@ pub fn redacted_config_json(cfg: &MemoryConfig, path: &Path) -> serde_json::Valu
         "daemon": {
             "auto_distill": cfg.daemon.auto_distill,
             "idle_sleep_secs": cfg.daemon.idle_sleep_secs,
+            "model": cfg.daemon.model,
         },
         "sync": {
             "dir": cfg.sync.dir,
@@ -129,14 +138,34 @@ pub fn redacted_config_json(cfg: &MemoryConfig, path: &Path) -> serde_json::Valu
         },
         "backup": {
             "dir": cfg.backup.dir,
-        }
+            "export_dir": cfg.backup.export_dir,
+        },
+        "scopes": cfg.scopes
     })
 }
 
 /// Apply a dotted key update such as `llm.model=gpt-4o-mini` or `daemon.auto_distill=false`.
 pub fn set_config_key(cfg: &mut MemoryConfig, key: &str, value: &str) -> Result<()> {
-    let k = key.trim().to_ascii_lowercase();
+    let raw_key = key.trim();
+    let k = raw_key.to_ascii_lowercase();
     let v = value.trim();
+    if let Some(path_part) = raw_key
+        .strip_prefix("scopes.")
+        .or_else(|| raw_key.strip_prefix("SCOPES."))
+    {
+        let norm_path = crate::scope::normalize_scope_path_key(path_part);
+        if norm_path.is_empty() {
+            return Err(MemoryError::InvalidArgs(
+                "scopes.<path> requires non-empty path".into(),
+            ));
+        }
+        if v.is_empty() {
+            cfg.scopes.remove(&norm_path);
+        } else {
+            cfg.scopes.insert(norm_path, v.to_string());
+        }
+        return Ok(());
+    }
     match k.as_str() {
         "llm.provider" => cfg.llm.provider = v.to_string(),
         "llm.base_url" => cfg.llm.base_url = v.to_string(),
@@ -151,12 +180,14 @@ pub fn set_config_key(cfg: &mut MemoryConfig, key: &str, value: &str) -> Result<
                 MemoryError::InvalidArgs(format!("invalid integer for {key}: {value}"))
             })?;
         }
+        "daemon.model" => cfg.daemon.model = v.to_string(),
         "sync.dir" => cfg.sync.dir = v.to_string(),
         "sync.device_id" => cfg.sync.device_id = v.to_string(),
         "backup.dir" => cfg.backup.dir = v.to_string(),
+        "backup.export_dir" => cfg.backup.export_dir = v.to_string(),
         _ => {
             return Err(MemoryError::InvalidArgs(format!(
-                "unknown config key `{key}`; valid keys: llm.provider, llm.base_url, llm.api_key, llm.model, daemon.auto_distill, daemon.idle_sleep_secs, sync.dir, sync.device_id, backup.dir"
+                "unknown config key `{key}`; valid keys: llm.provider, llm.base_url, llm.api_key, llm.model, daemon.auto_distill, daemon.idle_sleep_secs, daemon.model, sync.dir, sync.device_id, backup.dir, backup.export_dir, scopes.<path>"
             )));
         }
     }
@@ -180,8 +211,16 @@ pub fn parse_config_toml(raw: &str) -> MemoryConfig {
         let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = k_raw.trim().to_ascii_lowercase();
         let val = parse_toml_scalar(v_raw.trim());
+        if section == "scopes" {
+            let k_unquoted = parse_toml_scalar(k_raw.trim());
+            let norm = crate::scope::normalize_scope_path_key(&k_unquoted);
+            if !norm.is_empty() && !val.trim().is_empty() {
+                cfg.scopes.insert(norm, val.trim().to_string());
+            }
+            continue;
+        }
+        let key = k_raw.trim().to_ascii_lowercase();
         let full = if section.is_empty() {
             key
         } else {
@@ -203,9 +242,10 @@ pub fn render_config_toml(cfg: &MemoryConfig) -> String {
     out.push_str("[daemon]\n");
     out.push_str(&format!("auto_distill = {}\n", cfg.daemon.auto_distill));
     out.push_str(&format!(
-        "idle_sleep_secs = {}\n\n",
+        "idle_sleep_secs = {}\n",
         cfg.daemon.idle_sleep_secs
     ));
+    out.push_str(&format!("model = {}\n\n", toml_quote(&cfg.daemon.model)));
     out.push_str("[sync]\n");
     out.push_str(&format!("dir = {}\n", toml_quote(&cfg.sync.dir)));
     out.push_str(&format!(
@@ -214,6 +254,20 @@ pub fn render_config_toml(cfg: &MemoryConfig) -> String {
     ));
     out.push_str("[backup]\n");
     out.push_str(&format!("dir = {}\n", toml_quote(&cfg.backup.dir)));
+    out.push_str(&format!(
+        "export_dir = {}\n",
+        toml_quote(&cfg.backup.export_dir)
+    ));
+    if !cfg.scopes.is_empty() {
+        out.push_str("\n[scopes]\n");
+        for (path_key, scope_val) in &cfg.scopes {
+            out.push_str(&format!(
+                "{} = {}\n",
+                toml_quote(path_key),
+                toml_quote(scope_val)
+            ));
+        }
+    }
     out
 }
 
