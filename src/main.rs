@@ -1,6 +1,6 @@
 //! `memory` — Zero-prose, cross-platform Rust memory kernel for AI agents (MCP + CLI first-class).
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use memory::backup::{
     create_encrypted_backup, export_memory, import_obsidian_vault, import_private_dir,
     restore_encrypted_backup,
@@ -37,7 +37,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum OutputFormat {
     /// Compact 1-line JSON (AI-first default)
     Json,
@@ -45,6 +45,18 @@ enum OutputFormat {
     Tsv,
     /// Indented JSON for human debugging
     Pretty,
+}
+
+fn parse_output_format(raw: Option<&str>) -> Result<OutputFormat> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(OutputFormat::Json),
+        Some(s) if s.eq_ignore_ascii_case("json") => Ok(OutputFormat::Json),
+        Some(s) if s.eq_ignore_ascii_case("tsv") => Ok(OutputFormat::Tsv),
+        Some(s) if s.eq_ignore_ascii_case("pretty") => Ok(OutputFormat::Pretty),
+        Some(other) => Err(MemoryError::InvalidArgs(format!(
+            "invalid output format '{other}': expected json | tsv | pretty"
+        ))),
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -79,9 +91,9 @@ struct Cli {
     #[arg(long, global = true, env = "MEMORY_HTTP_PORT", default_value_t = 47321)]
     http_port: u16,
 
-    /// Output format (`json` compact 1-line default, `tsv`, or `pretty`)
-    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
-    format: OutputFormat,
+    /// Output format (`json` compact 1-line default, `tsv`, `pretty`; or `md`/`dir`/`jsonl` for `memory export`)
+    #[arg(long, global = true)]
+    format: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -430,10 +442,11 @@ enum Commands {
         key: String,
     },
 
-    /// On-demand human export (`md` or `jsonl`)
+    /// On-demand human export (`md`, `dir`, or `jsonl`)
     Export {
-        #[arg(long, default_value = "md")]
-        format: String,
+        /// Explicit export kind (`md`, `dir`, or `jsonl`); `--format md|dir|jsonl` is also supported
+        #[arg(long = "fmt")]
+        fmt: Option<String>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -637,8 +650,7 @@ fn print_output(val: &Value, format: OutputFormat) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -647,14 +659,32 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
-    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
-    let semantic = !cli.no_semantic;
+    // Windows MSVC debug builds default to a 1 MB main-thread stack; run on an 8 MB stack
+    // matching Linux/macOS so large async CLI state machines never overflow in debug tests.
+    let handle = std::thread::Builder::new()
+        .name("memory-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cli = Cli::parse();
+            let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+            let semantic = !cli.no_semantic;
 
-    let res = run(cli, data_dir, semantic).await;
-    if let Err(err) = res {
-        eprintln!("{}", err.to_wire_json());
-        std::process::exit(1);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(4 * 1024 * 1024)
+                .build()
+                .expect("failed to build Tokio runtime");
+
+            let res = rt.block_on(Box::pin(run(cli, data_dir, semantic)));
+            if let Err(err) = res {
+                eprintln!("{}", err.to_wire_json());
+                std::process::exit(1);
+            }
+        })
+        .expect("failed to spawn memory main thread");
+
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -743,13 +773,24 @@ async fn fetch_versions_for_ids(
 }
 
 async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
+    let (out_fmt, export_fmt_override) = match (&cli.command, cli.format.as_deref()) {
+        (Commands::Export { .. }, Some(f))
+            if f.eq_ignore_ascii_case("md")
+                || f.eq_ignore_ascii_case("dir")
+                || f.eq_ignore_ascii_case("jsonl") =>
+        {
+            (OutputFormat::Json, Some(f.to_string()))
+        }
+        (_, raw) => (parse_output_format(raw)?, None),
+    };
+
     let ctx = IpcCtx {
         data_dir: &data_dir,
         agent: &cli.agent,
         semantic,
         model: cli.model.as_deref(),
         http_port: Some(cli.http_port),
-        format: cli.format,
+        format: out_fmt,
     };
 
     match cli.command {
@@ -786,14 +827,14 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                             "data_dir": normalize_data_dir_key(&data_dir)
                         }),
                     };
-                    print_output(&out, cli.format);
+                    print_output(&out, out_fmt);
                     Ok(())
                 }
                 Some(DaemonAction::Stop) => {
                     let stopped = try_drain(&data_dir).await;
                     print_output(
                         &json!({"stopped": stopped, "data_dir": normalize_data_dir_key(&data_dir)}),
-                        cli.format,
+                        out_fmt,
                     );
                     Ok(())
                 }
@@ -801,7 +842,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     if let Ok(resp) = try_ping(&data_dir).await {
                         print_output(
                             &json!({"started": false, "already_running": true, "daemon": resp.data.unwrap_or_default()}),
-                            cli.format,
+                            out_fmt,
                         );
                         return Ok(());
                     }
@@ -811,7 +852,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                         if let Ok(resp) = try_ping(&data_dir).await {
                             print_output(
                                 &json!({"started": true, "daemon": resp.data.unwrap_or_default()}),
-                                cli.format,
+                                out_fmt,
                             );
                             return Ok(());
                         }
@@ -831,7 +872,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                         if let Ok(resp) = try_ping(&data_dir).await {
                             print_output(
                                 &json!({"restarted": true, "drained_previous": drained, "daemon": resp.data.unwrap_or_default()}),
-                                cli.format,
+                                out_fmt,
                             );
                             return Ok(());
                         }
@@ -1104,12 +1145,9 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     {
                         filtered.insert(slot_name, Value::String(val.to_string()));
                     }
-                    print_output(&json!({"u": 1, "e": data["e"], "l0": filtered}), cli.format);
+                    print_output(&json!({"u": 1, "e": data["e"], "l0": filtered}), out_fmt);
                 } else {
-                    print_output(
-                        &json!({"u": 1, "e": data["e"], "l0": data["l0"]}),
-                        cli.format,
-                    );
+                    print_output(&json!({"u": 1, "e": data["e"], "l0": data["l0"]}), out_fmt);
                 }
                 Ok(())
             }
@@ -1299,7 +1337,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 "audit": audit_data.map(|v| v["data"].clone()),
                 "connect_state": connect_state,
             });
-            print_output(&report, cli.format);
+            print_output(&report, out_fmt);
             Ok(())
         }
         Commands::Connect {
@@ -1331,10 +1369,10 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             let val = Value::Array(out);
             print_output(
                 &val,
-                if cli.format == OutputFormat::Json {
+                if out_fmt == OutputFormat::Json {
                     OutputFormat::Pretty
                 } else {
-                    cli.format
+                    out_fmt
                 },
             );
             Ok(())
@@ -1347,7 +1385,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
             }
-            print_output(&out, cli.format);
+            print_output(&out, out_fmt);
             Ok(())
         }
         Commands::Compact {
@@ -1374,7 +1412,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
                 }
             }
-            print_output(&out, cli.format);
+            print_output(&out, out_fmt);
             Ok(())
         }
         Commands::Adjudicate { limit, dry_run } => {
@@ -1397,7 +1435,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
                 }
             }
-            print_output(&out, cli.format);
+            print_output(&out, out_fmt);
             Ok(())
         }
         Commands::Config { action } => {
@@ -1405,13 +1443,13 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             match action {
                 ConfigAction::Show => {
                     let cfg = load_config(&data_dir);
-                    print_output(&redacted_config_json(&cfg, &p), cli.format);
+                    print_output(&redacted_config_json(&cfg, &p), out_fmt);
                 }
                 ConfigAction::Set { key, value } => {
                     let mut cfg = load_config(&data_dir);
                     set_config_key(&mut cfg, &key, &value)?;
                     let saved = save_config(&data_dir, &cfg)?;
-                    print_output(&redacted_config_json(&cfg, &saved), cli.format);
+                    print_output(&redacted_config_json(&cfg, &saved), out_fmt);
                 }
                 ConfigAction::Init { from_env } => {
                     let mut cfg = load_config(&data_dir);
@@ -1430,7 +1468,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                         }
                     }
                     let saved = save_config(&data_dir, &cfg)?;
-                    print_output(&redacted_config_json(&cfg, &saved), cli.format);
+                    print_output(&redacted_config_json(&cfg, &saved), out_fmt);
                 }
             }
             Ok(())
@@ -1458,7 +1496,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 }
             };
             let val = serde_json::to_value(&summary).unwrap_or_default();
-            print_output(&val, cli.format);
+            print_output(&val, out_fmt);
             if let Some(min_r5) = min_recall5 {
                 if summary.recall_at_5 < min_r5 {
                     return Err(MemoryError::Internal(format!(
@@ -1488,7 +1526,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                 budget,
                 dry_run,
             )?;
-            print_output(&out, cli.format);
+            print_output(&out, out_fmt);
             Ok(())
         }
         Commands::Sync { action } => {
@@ -1510,7 +1548,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     let sdir = resolve_sync_dir(dir)?;
                     let store = Store::open(&data_dir)?;
                     let rep = sync_push(&store, &sdir, &key)?;
-                    print_output(&rep, cli.format);
+                    print_output(&rep, out_fmt);
                 }
                 SyncAction::Pull { dir, key } => {
                     let sdir = resolve_sync_dir(dir)?;
@@ -1520,13 +1558,13 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     if let Some(obj) = rep.as_object_mut() {
                         obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
                     }
-                    print_output(&rep, cli.format);
+                    print_output(&rep, out_fmt);
                 }
                 SyncAction::Status { dir } => {
                     let sdir = resolve_sync_dir(dir)?;
                     let store = Store::open(&data_dir)?;
                     let rep = sync_status(&store, &sdir)?;
-                    print_output(&rep, cli.format);
+                    print_output(&rep, out_fmt);
                 }
             }
             Ok(())
@@ -1576,14 +1614,14 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
                     "authenticated_url": url,
                     "browser_opened": opened
                 }),
-                cli.format,
+                out_fmt,
             );
             Ok(())
         }
         Commands::Backup { key, out } => {
             let store = Store::open(&data_dir)?;
             let rep = create_encrypted_backup(&store, &key, out.as_deref())?;
-            print_output(&rep, cli.format);
+            print_output(&rep, out_fmt);
             Ok(())
         }
         Commands::RestoreSnapshot { snapshot, key } => {
@@ -1596,13 +1634,14 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             if let Some(obj) = rep.as_object_mut() {
                 obj.insert("daemon_drained".into(), Value::Bool(drained));
             }
-            print_output(&rep, cli.format);
+            print_output(&rep, out_fmt);
             Ok(())
         }
-        Commands::Export { format, out } => {
+        Commands::Export { fmt, out } => {
             let store = Store::open(&data_dir)?;
-            let rep = export_memory(&store, &format, &out)?;
-            print_output(&rep, cli.format);
+            let export_fmt = fmt.or(export_fmt_override).unwrap_or_else(|| "md".into());
+            let rep = export_memory(&store, &export_fmt, &out)?;
+            print_output(&rep, out_fmt);
             Ok(())
         }
         Commands::ImportVault { vault } => {
@@ -1612,7 +1651,7 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             if let Some(obj) = rep.as_object_mut() {
                 obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
             }
-            print_output(&rep, cli.format);
+            print_output(&rep, out_fmt);
             Ok(())
         }
         Commands::ImportPrivate { dir, scope } => {
@@ -1622,17 +1661,17 @@ async fn run(cli: Cli, data_dir: PathBuf, semantic: bool) -> Result<()> {
             if let Some(obj) = rep.as_object_mut() {
                 obj.insert("daemon_reloaded".into(), Value::Bool(reloaded));
             }
-            print_output(&rep, cli.format);
+            print_output(&rep, out_fmt);
             Ok(())
         }
         Commands::Upgrade { check } => {
             let rep = run_self_upgrade(&data_dir, cli.http_port, check).await?;
             print_output(
                 &rep,
-                if cli.format == OutputFormat::Json {
+                if out_fmt == OutputFormat::Json {
                     OutputFormat::Pretty
                 } else {
-                    cli.format
+                    out_fmt
                 },
             );
             Ok(())
@@ -1653,4 +1692,51 @@ async fn check_http_health(port: u16) -> bool {
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_clap_invariants_and_export_format_parse() {
+        Cli::command().debug_assert();
+
+        let parsed_dir =
+            Cli::try_parse_from(["memory", "export", "--format", "dir", "--out", "out_dir"])
+                .expect("export --format dir should parse without clap conflict");
+        assert_eq!(parsed_dir.format.as_deref(), Some("dir"));
+        assert!(matches!(
+            parsed_dir.command,
+            Commands::Export { fmt: None, .. }
+        ));
+
+        let parsed_jsonl = Cli::try_parse_from([
+            "memory",
+            "export",
+            "--fmt",
+            "jsonl",
+            "--out",
+            "out.jsonl",
+            "--format",
+            "pretty",
+        ])
+        .expect("export --fmt jsonl --format pretty should parse");
+        assert_eq!(parsed_jsonl.format.as_deref(), Some("pretty"));
+        assert!(matches!(
+            parsed_jsonl.command,
+            Commands::Export {
+                fmt: Some(ref f),
+                ..
+            } if f == "jsonl"
+        ));
+
+        let parsed_recall = Cli::try_parse_from(["memory", "recall", "hello", "--format", "tsv"])
+            .expect("recall --format tsv should parse");
+        assert_eq!(
+            parse_output_format(parsed_recall.format.as_deref()).unwrap(),
+            OutputFormat::Tsv
+        );
+    }
 }

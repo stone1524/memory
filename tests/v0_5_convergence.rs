@@ -795,3 +795,76 @@ fn test_cross_platform_connector_tier1_tier2_retire_and_drift() {
         assert_eq!(drift[client]["mcp_present"], true);
     }
 }
+
+#[test]
+fn test_cli_export_format_no_clap_conflict() {
+    let data_dir = TempDir::new().unwrap();
+    let export_dir = TempDir::new().unwrap();
+    let jsonl_out = data_dir.path().join("dump.jsonl");
+    let bin = env!("CARGO_BIN_EXE_memory");
+
+    // Seed one claim via store so export has concrete content
+    {
+        let emb: Arc<dyn Embedder> = Arc::new(TestHashEmbedder::new(64));
+        let mut engine = MemoryEngine::open(Store::open(data_dir.path()).unwrap(), emb).unwrap();
+        engine
+            .commit(
+                CommitReq {
+                    ops: vec![CommitOp::Add {
+                        k: ClaimKind::Rule,
+                        s: "global".into(),
+                        c: "CLI export --format dir/jsonl must not collide with global --format."
+                            .into(),
+                        tags: vec!["cli".into()],
+                        sup: vec![],
+                        dep: vec![],
+                        rel: vec![],
+                        ttl_s: None,
+                        conf: Some(1.0),
+                    }],
+                },
+                "test",
+            )
+            .unwrap();
+    }
+
+    let out_dir = std::process::Command::new(bin)
+        .args([
+            "--no-semantic",
+            "--data-dir",
+            &data_dir.path().to_string_lossy(),
+            "export",
+            "--format",
+            "dir",
+            "--out",
+            &export_dir.path().to_string_lossy(),
+        ])
+        .output()
+        .expect("failed to execute memory export --format dir");
+    assert!(
+        out_dir.status.success(),
+        "export --format dir failed: stderr={}",
+        String::from_utf8_lossy(&out_dir.stderr)
+    );
+    assert!(export_dir.path().join("L0.md").exists());
+
+    let out_jsonl = std::process::Command::new(bin)
+        .args([
+            "--no-semantic",
+            "--data-dir",
+            &data_dir.path().to_string_lossy(),
+            "export",
+            "--format",
+            "jsonl",
+            "--out",
+            &jsonl_out.to_string_lossy(),
+        ])
+        .output()
+        .expect("failed to execute memory export --format jsonl");
+    assert!(
+        out_jsonl.status.success(),
+        "export --format jsonl failed: stderr={}",
+        String::from_utf8_lossy(&out_jsonl.stderr)
+    );
+    assert!(jsonl_out.exists());
+}

@@ -1,6 +1,6 @@
 {
   "name": "@stone1524/memory",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Zero-prose, ultra-fast Rust memory kernel for AI agents (MCP stdio/HTTP + OpenAPI + CLI)",
   "license": "MIT",
   "type": "module",

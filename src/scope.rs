@@ -132,19 +132,35 @@ pub fn resolve_workspace_scope(dir: &Path, data_dir: &Path) -> Option<String> {
     if cfg.scopes.is_empty() {
         return None;
     }
-    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let norm_dir = normalize_scope_path_key(&resolved.to_string_lossy());
+    let mut dir_candidates = vec![normalize_scope_path_key(&dir.to_string_lossy())];
+    if let Ok(resolved) = std::fs::canonicalize(dir) {
+        let canon = normalize_scope_path_key(&resolved.to_string_lossy());
+        if !canon.is_empty() && !dir_candidates.contains(&canon) {
+            dir_candidates.push(canon);
+        }
+    }
     let mut best: Option<(usize, String)> = None;
     for (prefix, scope_val) in &cfg.scopes {
         let norm_pref = normalize_scope_path_key(prefix);
         if norm_pref.is_empty() || scope_val.trim().is_empty() {
             continue;
         }
-        let matches = norm_dir == norm_pref
-            || norm_dir
-                .strip_prefix(&norm_pref)
-                .map(|rest| rest.starts_with('/'))
-                .unwrap_or(false);
+        let mut pref_candidates = vec![norm_pref.clone()];
+        if let Ok(resolved_pref) = std::fs::canonicalize(Path::new(prefix)) {
+            let canon_pref = normalize_scope_path_key(&resolved_pref.to_string_lossy());
+            if !canon_pref.is_empty() && !pref_candidates.contains(&canon_pref) {
+                pref_candidates.push(canon_pref);
+            }
+        }
+        let matches = dir_candidates.iter().any(|nd| {
+            pref_candidates.iter().any(|np| {
+                nd == np
+                    || nd
+                        .strip_prefix(np.as_str())
+                        .map(|rest| rest.starts_with('/'))
+                        .unwrap_or(false)
+            })
+        });
         if matches {
             let len = norm_pref.len();
             if best.as_ref().map(|(b, _)| len > *b).unwrap_or(true) {

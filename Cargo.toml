@@ -1,13 +1,12 @@
 [package]
 name = "memory"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.85"
 authors = ["stone1524"]
 license = "MIT"
 description = "Zero-prose, ultra-fast Rust memory kernel for AI agents: single-file SQLite bi-temporal claim graph, local INT8 ONNX hybrid RAG (<3ms), warm IPC daemon, and 4 compact MCP/HTTP/OpenAPI/CLI primitives."
 repository = "https://github.com/stone1524/memory"
-homepage = "https://github.com/stone1524/memory"
 keywords = ["mcp", "ai-agents", "memory", "sqlite", "rag"]
 categories = ["command-line-utilities", "database", "development-tools"]
 
@@ -59,7 +58,6 @@ ed25519-dalek = { version = "2.1", features = ["std"] }
 base64 = "0.22"
 
 # Utilities & Platform Paths
-anyhow = "1.0"
 thiserror = "2.0"
 directories = "6.0"
 tracing = "0.1"
